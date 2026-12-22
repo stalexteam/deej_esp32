@@ -25,13 +25,14 @@ type idlePort struct {
 	chunks []string
 	idle   int
 	delay  time.Duration
+	err    error // returned by empty reads
 }
 
 func (p *idlePort) Read(b []byte) (int, error) {
 	if p.idle > 0 {
 		p.idle--
 		time.Sleep(p.delay)
-		return 0, nil
+		return 0, p.err
 	}
 	if len(p.chunks) == 0 {
 		return 0, errors.New("unplugged")
@@ -53,6 +54,11 @@ func newIOTestDeej(t *testing.T, f *fakeFinder) *Deej {
 }
 
 func TestSerialSurvivesSilence(t *testing.T) {
+	t.Run("windows", func(t *testing.T) { testSerialSurvivesSilence(t, nil) })
+	t.Run("linux", func(t *testing.T) { testSerialSurvivesSilence(t, io.EOF) })
+}
+
+func testSerialSurvivesSilence(t *testing.T, emptyReadErr error) {
 	f := &fakeFinder{}
 	d := newIOTestDeej(t, f)
 	d.sessions.initialize()
@@ -62,6 +68,7 @@ func TestSerialSurvivesSilence(t *testing.T) {
 		chunks: []string{`{"id":"sensor-pot0",`, "\"value\":42}\n"},
 		idle:   150,
 		delay:  2 * time.Millisecond,
+		err:    emptyReadErr,
 	}
 	if err := d.serial.run(context.Background(), port); err == nil || err.Error() != "unplugged" {
 		t.Fatalf("unexpected error: %v", err)
@@ -71,8 +78,11 @@ func TestSerialSurvivesSilence(t *testing.T) {
 
 func TestSerialDetectsDeadPort(t *testing.T) {
 	d := newIOTestDeej(t, &fakeFinder{})
-	if err := d.serial.run(context.Background(), &idlePort{idle: 1 << 30}); !errors.Is(err, io.ErrNoProgress) {
-		t.Fatalf("unexpected error: %v", err)
+	for _, emptyReadErr := range []error{nil, io.EOF} {
+		port := &idlePort{idle: 1 << 30, err: emptyReadErr}
+		if err := d.serial.run(context.Background(), port); !errors.Is(err, io.ErrNoProgress) {
+			t.Fatalf("unexpected error: %v", err)
+		}
 	}
 }
 

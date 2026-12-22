@@ -204,6 +204,9 @@ func (r *serialReader) Read(p []byte) (int, error) {
 		start := time.Now()
 
 		n, err := r.conn.Read(p)
+		if n == 0 && err == io.EOF {
+			err = nil // this is how a read that timed out looks like on Linux
+		}
 		if n > 0 || err != nil {
 			return n, err
 		}
