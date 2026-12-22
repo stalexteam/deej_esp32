@@ -69,6 +69,7 @@ slider_override:
 #           - type: execute    # Run an application
 #             app: "notepad.exe"
 #             args: []         # Optional command-line arguments
+#             hide: false      # Start with the window hidden (Windows only, default: false)
 #             wait: false      # Wait for completion (default: false)
 #             wait_timeout: 0  # Timeout in ms for wait: true (0 = infinite, default: 0)
 #             wait_wnd:        # Wait for window (Windows only, only with wait: false)

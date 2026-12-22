@@ -93,6 +93,7 @@ If deej ever closes by itself, check `logs/deej-crash.log`: it contains the reas
 * `system` - Control system sounds volume
 * Device targeting by full name (e.g., "Speakers (Realtek High Definition Audio)")
 * `wait_wnd` option for button actions (wait for window to appear)
+* `hide` option for button actions (start the application with its window hidden)
 
 ### Linux-Specific
 
