@@ -28,6 +28,24 @@ const (
 	crashLogMaxSizeMB = 5
 )
 
+// newLogFile creates a log file that's rotated when it gets too big
+func newLogFile(path string) (*lumberjack.Logger, error) {
+
+	// delete a log file left by a version that didn't limit its size. those can take up gigabytes, and rotating
+	// such a file would only rename it, keeping it around until enough new logs are written
+	if info, err := os.Stat(path); err == nil && info.Size() > logMaxSizeMB*1024*1024 {
+		if err := os.Remove(path); err != nil {
+			return nil, fmt.Errorf("remove oversized log file: %w", err)
+		}
+	}
+
+	return &lumberjack.Logger{
+		Filename:   path,
+		MaxSize:    logMaxSizeMB,
+		MaxBackups: logMaxBackups,
+	}, nil
+}
+
 // SetupCrashLog makes unrecovered panics and fatal runtime errors get written to a file.
 // by default these are only printed to stderr, which doesn't exist in release builds - so deej would just vanish
 func SetupCrashLog(buildType string, version string) error {
@@ -98,10 +116,9 @@ func NewLogger(buildType string) (*zap.SugaredLogger, error) {
 
 	// zap can't limit the size of its output file, so replace it with one that's rotated
 	if buildType == buildTypeRelease {
-		output := &lumberjack.Logger{
-			Filename:   filepath.Join(logDirectory, logFilename),
-			MaxSize:    logMaxSizeMB,
-			MaxBackups: logMaxBackups,
+		output, err := newLogFile(filepath.Join(logDirectory, logFilename))
+		if err != nil {
+			return nil, err
 		}
 
 		options = append(options, zap.WrapCore(func(zapcore.Core) zapcore.Core {
