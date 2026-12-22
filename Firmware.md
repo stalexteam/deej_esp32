@@ -23,15 +23,16 @@ ESPHome provides a YAML-based configuration system that makes it easy to customi
 
 All firmware configuration files are located in the `esphome/` directory:
 
-* `mix_latching.yaml` - Configuration for latching switches (preferred for cases when mute switches not required)
+* `mix_latching.yaml` - Configuration for latching switches
 * `mix_momentary.yaml` - Configuration for momentary switches
+* `mix_none.yaml` - Configuration without mute switches
 * `mix_tools.hpp` - C++ header with custom functions
 * `mix_tools.cpp` - C++ source file (minimal, mostly definitions)
 
 ### Building Process
 
 1. **Copy configuration files** to your ESPHome config directory:
-   * Copy `mix_*.yaml` file (choose latching or momentary)
+   * Copy `mix_*.yaml` file (choose latching, momentary or none)
    * Copy `mix_tools.hpp` and `mix_tools.cpp` to the same directory
    * Modify .yaml (and .hpp) to fit your needs.
 
@@ -124,6 +125,8 @@ The following features are **active by default** in the provided configurations:
   **Latching switches**: Use `mix_latching.yaml` (preferred)
   
   **Momentary switches**: Use `mix_momentary.yaml`
+  
+  **No switches**: Use `mix_none.yaml` (with the other two, a switch that is not connected is reported as `true`, which mutes the sound)
 
 
 #### 🔧 Extra UART (Multi-Wired Setup)
