@@ -1,7 +1,9 @@
 package util
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -26,7 +28,27 @@ const (
 var (
 	lastGetCurrentWindowResult []string
 	lastGetCurrentWindowCall   = time.Now()
+
+	// protects the variables above and childWindowPIDs
+	currentWindowLock sync.Mutex
+
+	// filled by enumChildWindowsCallback
+	childWindowPIDs []uint32
 )
+
+// callbacks passed to windows are never freed, and the process is killed by the Go runtime after creating 2000 of them.
+// so this must only be created once, instead of on every enumeration
+var enumChildWindowsCallback = syscall.NewCallback(func(childHWND win.HWND, lParam uintptr) uintptr {
+	var childPID uint32
+	win.GetWindowThreadProcessId(childHWND, &childPID)
+
+	if !slices.Contains(childWindowPIDs, childPID) {
+		childWindowPIDs = append(childWindowPIDs, childPID)
+	}
+
+	// indicates to the system to keep iterating
+	return 1
+})
 
 // processPathCache is a thread-safe PID -> path cache.
 // It avoids repeated OpenProcess/QueryFullProcessImageNameW calls on every session refresh,
@@ -89,15 +111,18 @@ func (c *processPathCache) Size() int {
 }
 
 func getCurrentWindowProcessNames() ([]string, error) {
+	currentWindowLock.Lock()
+	defer currentWindowLock.Unlock()
 
 	// apply an internal cooldown on this function to avoid calling windows API functions too frequently.
 	// return a cached value during that cooldown
 	now := time.Now()
 	if lastGetCurrentWindowCall.Add(getCurrentWindowInternalCooldown).After(now) {
-		return lastGetCurrentWindowResult, nil
+		return append([]string(nil), lastGetCurrentWindowResult...), nil
 	}
 
 	lastGetCurrentWindowCall = now
+	lastGetCurrentWindowResult = nil
 
 	// the logic of this implementation is a bit convoluted because of the way UWP apps
 	// (also known as "modern win 10 apps" or "microsoft store apps") work.
@@ -110,30 +135,6 @@ func getCurrentWindowProcessNames() ([]string, error) {
 	// (like steam, and the league client, and any UWP app)
 
 	result := []string{}
-
-	// a callback that will be called for each child window of the foreground window, if it has any
-	enumChildWindowsCallback := func(childHWND *uintptr, lParam *uintptr) uintptr {
-
-		// cast the outer lp into something we can work with (maybe closures are good enough?)
-		ownerPID := (*uint32)(unsafe.Pointer(lParam))
-
-		// get the child window's real PID
-		var childPID uint32
-		win.GetWindowThreadProcessId((win.HWND)(unsafe.Pointer(childHWND)), &childPID)
-
-		// compare it to the parent's - if they're different, add the child window's process to our list of process names
-		if childPID != *ownerPID {
-
-			// warning: this can silently fail, needs to be tested more thoroughly and possibly reverted in the future
-			actualProcess, err := ps.FindProcess(int(childPID))
-			if err == nil {
-				result = append(result, actualProcess.Executable())
-			}
-		}
-
-		// indicates to the system to keep iterating
-		return 1
-	}
 
 	// get the current foreground window
 	hwnd := win.GetForegroundWindow()
@@ -153,24 +154,48 @@ func getCurrentWindowProcessNames() ([]string, error) {
 		return nil, fmt.Errorf("get parent process for pid %d: %w", ownerPID, err)
 	}
 
+	// a nil process without an error means that it has already exited
+	if process == nil {
+		return nil, nil
+	}
+
 	// add it to our result slice
 	result = append(result, process.Executable())
 
 	// iterate its child windows, adding their names too
-	win.EnumChildWindows(hwnd, syscall.NewCallback(enumChildWindowsCallback), (uintptr)(unsafe.Pointer(&ownerPID)))
+	for _, childPID := range getChildWindowPIDs(hwnd) {
+
+		// compare it to the parent's - if they're different, add the child window's process to our list of process names
+		if childPID == ownerPID {
+			continue
+		}
+
+		// warning: this can silently fail, needs to be tested more thoroughly and possibly reverted in the future
+		childProcess, err := ps.FindProcess(int(childPID))
+		if err == nil && childProcess != nil {
+			result = append(result, childProcess.Executable())
+		}
+	}
 
 	// cache & return whichever executable names we ended up with
 	lastGetCurrentWindowResult = result
-	return result, nil
+	return append([]string(nil), result...), nil
+}
+
+// getChildWindowPIDs returns the distinct PIDs owning the child windows of the given window.
+// must be called with currentWindowLock held
+func getChildWindowPIDs(hwnd win.HWND) []uint32 {
+	childWindowPIDs = nil
+	win.EnumChildWindows(hwnd, enumChildWindowsCallback, 0)
+
+	return childWindowPIDs
 }
 
 // IsAccessDeniedError returns true if the error is a Windows ERROR_ACCESS_DENIED (code 5).
 // This typically means a process is protected by anti-cheat software or elevated privileges.
 func IsAccessDeniedError(err error) bool {
-	if errno, ok := err.(syscall.Errno); ok {
-		return uintptr(errno) == errorAccessDenied
-	}
-	return false
+	var errno syscall.Errno
+	return errors.As(err, &errno) && uintptr(errno) == errorAccessDenied
 }
 
 // GetProcessPath returns the full Win32 path to the executable for the given PID.
