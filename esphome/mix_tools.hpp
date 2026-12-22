@@ -40,14 +40,11 @@ inline void hostsend_pot(int id) {
 
 inline void process_pot(
     uint16_t pot_id,
-    adc::ADCSensor *adc_sens,
     template_::TemplateSensor *pot_sens,
     uint16_t pot_raw,
-    uint32_t normal_ms,
-    uint32_t throttle_ms,
     bool invert
 ) {
-    if (pot_id >= MIXER_POT_COUNT_MAX || adc_sens == nullptr || pot_sens == nullptr) return;
+    if (pot_id >= MIXER_POT_COUNT_MAX || pot_sens == nullptr) return;
     if (mixer_pot_max_id < pot_id)
         mixer_pot_max_id = pot_id;
 
@@ -72,15 +69,12 @@ inline void process_pot(
 
     if (changed) {
         mixer_pot_value[pot_id] = cand;
-        hostsend_pot(pot_id);
-        pot_sens->publish_state(mixer_pot_value[pot_id] / 10);
-        
-        if (adc_sens->get_update_interval() != throttle_ms) {
-            adc_sens->set_update_interval(throttle_ms);
-        }
-    } else {
-        if (adc_sens->get_update_interval() != normal_ms) {
-            adc_sens->set_update_interval(normal_ms);
+
+        // values are sent as whole percents, so small changes don't have to alter the sent value.
+        // the same value is only repeated by hostsend_all
+        if (last < 0 || cand / 10 != last / 10) {
+            hostsend_pot(pot_id);
+            pot_sens->publish_state(cand / 10);
         }
     }
 }

@@ -1,7 +1,6 @@
 substitutions:
   adc_attenuation: 12db 
   debounce_interval: 30
-  throtle_interval: 75
   update_interval: 10
   adc_samples: 16       #JFYI: max sample rate about 6k
   click_timing_single: [ON for at most 0.5s, OFF for at least 0.2s]
@@ -213,7 +212,7 @@ sensor:
     on_value:
       then:
         - lambda: |-
-            process_pot(0, id(s0_v), id(pot0), (uint16_t)x, ${update_interval}, ${throtle_interval}, false);
+            process_pot(0, id(pot0), (uint16_t)x, false);
 
   - platform: template
     id: pot1
@@ -231,7 +230,7 @@ sensor:
     on_value:
       then:
         - lambda: |-
-            process_pot(1, id(s1_v), id(pot1), (uint16_t)x, ${update_interval}, ${throtle_interval}, false);
+            process_pot(1, id(pot1), (uint16_t)x, false);
 
   - platform: template
     id: pot2
@@ -249,7 +248,7 @@ sensor:
     on_value:
       then:
         - lambda: |-
-            process_pot(2, id(s2_v), id(pot2), (uint16_t)x, ${update_interval}, ${throtle_interval}, false);
+            process_pot(2, id(pot2), (uint16_t)x, false);
 
   - platform: template
     id: pot3
@@ -267,7 +266,7 @@ sensor:
     on_value:
       then:
         - lambda: |-
-            process_pot(3, id(s3_v), id(pot3), (uint16_t)x, ${update_interval}, ${throtle_interval}, false);
+            process_pot(3, id(pot3), (uint16_t)x, false);
 
   - platform: template
     id: pot4
@@ -285,7 +284,7 @@ sensor:
     on_value:
       then:
         - lambda: |-
-            process_pot(4, id(s4_v), id(pot4), (uint16_t)x, ${update_interval}, ${throtle_interval}, false);
+            process_pot(4, id(pot4), (uint16_t)x, false);
 
   - platform: template
     id: pot5
@@ -303,7 +302,7 @@ sensor:
     on_value:
       then:
         - lambda: |-
-            process_pot(5, id(s5_v), id(pot5), (uint16_t)x, ${update_interval}, ${throtle_interval}, false);
+            process_pot(5, id(pot5), (uint16_t)x, false);
 
 binary_sensor:
   - platform: gpio

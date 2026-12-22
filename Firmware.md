@@ -254,8 +254,7 @@ These parameters control firmware behavior:
 
 * `adc_attenuation`: ADC attenuation (6db or 12db) - affects voltage range
 * `debounce_interval`: Switch/button debounce time in milliseconds (default: 30ms)
-* `throtle_interval`: Throttle interval for sliders when moving (default: 75ms)
-* `update_interval`: Normal update interval for sliders (default: 10ms)
+* `update_interval`: How often sliders are read (default: 10ms). A value is sent as soon as it changes, unchanged values are only repeated once per second
 * `adc_samples`: Number of ADC samples for averaging (default: 16)
 * `click_timing_single`: Timing for single click detection (default: `[ON for at most 0.5s, OFF for at least 0.2s]`)
 * `click_timing_double`: Timing for double click detection (default: `[ON for at most 0.5s, OFF for at most 0.4s, ON for at most 0.5s]`)
@@ -266,7 +265,7 @@ These parameters control firmware behavior:
 * **Voltage divider**: If using voltage divider (pot vcc ~= 1.5v), change `adc_attenuation` to `6db` (to increase resolution, if not enought)
 * **Diode drop**: If using diode, keep `adc_attenuation` at `12db` (default)
 * **More sliders**: Increase `update_interval` if experiencing performance issues
-* **Faster response**: Decrease `throtle_interval` (may cause performance issues)
+* **Faster response**: Decrease `update_interval` (may cause performance issues)
 
 ---
 
