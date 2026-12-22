@@ -298,7 +298,7 @@ func (d *Deej) stop() error {
 	// Cancel all running button actions
 	if d.buttonHandler != nil {
 		d.logger.Debug("Cancelling all running button actions on shutdown")
-		d.buttonHandler.CancelAllActions()
+		d.buttonHandler.CancelAllActions(false)
 	}
 
 	// Stop SSE server if running
@@ -687,7 +687,7 @@ func (d *Deej) setupOnConfigReload() {
 
 				if shouldCancel {
 					d.logger.Info("Config reloaded with cancel_on_reload=true, cancelling all running button actions")
-					d.buttonHandler.CancelAllActions()
+					d.buttonHandler.CancelAllActions(true)
 				}
 				// Update configuration (this happens after cancel check to use new config)
 				d.buttonHandler.UpdateConfig(d.config.ButtonsMapping)

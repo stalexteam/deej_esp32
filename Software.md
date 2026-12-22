@@ -61,7 +61,7 @@ If both UART and SSE are configured, SSE is used while the serial port is unavai
 The `config.yaml` file is automatically watched for changes. When you save the file:
 * Configuration is reloaded automatically
 * System notification confirms reload
-* Running button actions can be cancelled (if `cancel_on_reload: true`)
+* Running button actions can be cancelled (if `cancel_on_reload: true`). This also terminates programs started by button actions that are still running, without saving their data
 
 ### System Tray Icon
 

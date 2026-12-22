@@ -61,6 +61,7 @@ slider_override:
 # Configuration structure:
 #   button_actions:
 #     cancel_on_reload: false  # If true, all running actions are cancelled when config is reloaded (default: false)
+#                              # This also terminates programs started by actions that are still running, unsaved data is lost
 #     <button_id>:             # Button ID (0-5, matching btn0-btn5 on ESP32)
 #       single:                # Single click action (optional)
 #         exclusive: true      # If true, new presses are ignored while action is running (default: true)

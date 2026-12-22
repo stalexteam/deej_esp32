@@ -727,11 +727,16 @@ func executeActionPlatform(ctx context.Context, step *ActionStep, buttonID int, 
 	// in that order. Unless closing it is left to a goroutine waiting for the process to exit
 	closeInBackground := false
 	defer func() {
+		if closeInBackground {
+			bh.trackLaunchedProgram(sei.hProcess, func() error { return terminateProcess(sei.hProcess) })
+		}
+
 		bh.untrackProcessHandle(key, sei.hProcess)
 
 		if closeInBackground {
 			go func() {
 				_ = waitForProcess(context.Background(), sei.hProcess)
+				bh.untrackLaunchedProgram(sei.hProcess)
 				closeHandle(sei.hProcess)
 			}()
 		} else {

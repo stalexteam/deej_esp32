@@ -3,6 +3,7 @@ package deej
 import (
 	"context"
 	"errors"
+	"syscall"
 	"testing"
 	"time"
 
@@ -64,8 +65,62 @@ func TestCancelAllActions(t *testing.T) {
 		return len(bh.runningActions), len(bh.trackedHandles)
 	}
 	eventually(t, "both processes to start", func() bool { a, h := count(); return a == 2 && h == 2 })
-	bh.CancelAllActions()
+	bh.CancelAllActions(false)
 	eventually(t, "both actions to end", func() bool { a, h := count(); return a == 0 && h == 0 })
+}
+
+func TestCancelLaunchedPrograms(t *testing.T) {
+	launch := func(seconds string) *ButtonHandler {
+		step := pingStep(seconds)
+		step.Wait = false
+
+		bh := newTestButtonHandler()
+		if err := bh.executeAction(context.Background(), []ActionStep{step}, 0, "single", "key"); err != nil {
+			t.Fatal(err)
+		}
+		return bh
+	}
+
+	// returns the only launched program along with a handle that stays valid after it's untracked
+	duplicate := func(bh *ButtonHandler) syscall.Handle {
+		bh.processMutex.RLock()
+		defer bh.processMutex.RUnlock()
+
+		if len(bh.launchedPrograms) != 1 {
+			t.Fatalf("%d launched programs", len(bh.launchedPrograms))
+		}
+
+		var handle syscall.Handle
+		for program := range bh.launchedPrograms {
+			self, _ := syscall.GetCurrentProcess()
+			if err := syscall.DuplicateHandle(self, program.(syscall.Handle), self, &handle, 0, false, syscall.DUPLICATE_SAME_ACCESS); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return handle
+	}
+
+	bh := launch("20")
+	handle := duplicate(bh)
+	defer closeHandle(handle)
+
+	// programs must outlive deej
+	bh.CancelAllActions(false)
+	time.Sleep(200 * time.Millisecond)
+	if isProcessTerminated(handle) {
+		t.Fatal("terminated on shutdown")
+	}
+
+	bh.CancelAllActions(true)
+	eventually(t, "program to be terminated", func() bool { return isProcessTerminated(handle) })
+
+	// programs that exit by themselves are forgotten
+	bh = launch("2")
+	eventually(t, "program to be untracked", func() bool {
+		bh.processMutex.RLock()
+		defer bh.processMutex.RUnlock()
+		return len(bh.launchedPrograms) == 0
+	})
 }
 
 func TestWindowEnumerationDoesNotExhaustCallbacks(t *testing.T) {

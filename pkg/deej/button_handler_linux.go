@@ -219,8 +219,9 @@ func executeActionPlatform(ctx context.Context, step *ActionStep, buttonID int, 
 		}
 		return err
 	} else {
-		// For wait: false, start the process and track it for potential killing on cancel_on_reload
-		cmd := exec.CommandContext(ctx, step.App, step.Args...)
+		// For wait: false, start the process and track it for potential killing on cancel_on_reload.
+		// It isn't bound to the context, because that's cancelled as soon as the action completes
+		cmd := exec.Command(step.App, step.Args...)
 
 		// If hide flag is set, hide the console window (no-op on Linux but keep for symmetry)
 		if step.Hide {
@@ -251,11 +252,12 @@ func executeActionPlatform(ctx context.Context, step *ActionStep, buttonID int, 
 			}
 		}
 
+		bh.trackLaunchedProgram(cmd, cmd.Process.Kill)
+
 		// Start a goroutine to wait for process completion
 		go func() {
 			cmd.Wait()
-			// Process has finished; untrack (deferred untrack will also run, but explicit is safe)
-			bh.untrackProcess(key, cmd)
+			bh.untrackLaunchedProgram(cmd)
 		}()
 
 		return nil

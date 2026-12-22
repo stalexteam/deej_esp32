@@ -56,7 +56,10 @@ type ButtonHandler struct {
 	// Tracked processes for forced termination on cancel_on_reload
 	trackedProcesses map[string]*exec.Cmd   // Linux: tracked exec.Cmd processes (protected by processMutex)
 	trackedHandles   map[string]interface{} // Windows: tracked syscall.Handle (stored as interface{} for build tag compatibility, protected by processMutex)
-	processMutex     sync.RWMutex           // Protects trackedProcesses and trackedHandles
+	// Programs started without waiting for them to exit, with functions that terminate them. Keyed by *exec.Cmd on Linux
+	// and by syscall.Handle on Windows (protected by processMutex)
+	launchedPrograms map[interface{}]func() error
+	processMutex     sync.RWMutex // Protects trackedProcesses, trackedHandles and launchedPrograms
 }
 
 // NewButtonHandler creates a new ButtonHandler instance
@@ -70,6 +73,7 @@ func NewButtonHandler(d *Deej, logger *zap.SugaredLogger) (*ButtonHandler, error
 		runningActions:   make(map[string]context.CancelFunc),
 		trackedProcesses: make(map[string]*exec.Cmd),
 		trackedHandles:   make(map[string]interface{}),
+		launchedPrograms: make(map[interface{}]func() error),
 	}
 
 	logger.Debug("ButtonHandler created")
@@ -92,8 +96,9 @@ func (bh *ButtonHandler) UpdateConfig(config *buttonsMap) {
 }
 
 // CancelAllActions cancels all currently running button actions and terminates tracked processes
-// This is called on config reload (if cancel_on_reload is true) and on shutdown
-func (bh *ButtonHandler) CancelAllActions() {
+// This is called on config reload (if cancel_on_reload is true) and on shutdown.
+// terminateLaunched also terminates programs left running by completed actions (the ones started without wait)
+func (bh *ButtonHandler) CancelAllActions(terminateLaunched bool) {
 	bh.actionsMutex.Lock()
 	actionsToCancel := make(map[string]context.CancelFunc)
 	for key, cancel := range bh.runningActions {
@@ -134,13 +139,25 @@ func (bh *ButtonHandler) CancelAllActions() {
 			bh.logger.Warnw("Failed to terminate process handle", "key", key, "error", err)
 		}
 	}
+
+	launchedCount := 0
+	if terminateLaunched {
+		launchedCount = len(bh.launchedPrograms)
+		for program, terminate := range bh.launchedPrograms {
+			if err := terminate(); err != nil {
+				bh.logger.Warnw("Failed to terminate launched program", "program", program, "error", err)
+			}
+		}
+		bh.launchedPrograms = make(map[interface{}]func() error)
+	}
 	bh.processMutex.Unlock()
 
-	if count > 0 || len(processesToKill) > 0 || len(handlesToKill) > 0 {
+	if count > 0 || len(processesToKill) > 0 || len(handlesToKill) > 0 || launchedCount > 0 {
 		bh.logger.Infow("Cancelled running button actions and terminated processes",
 			"actions_count", count,
 			"processes_count", len(processesToKill),
-			"handles_count", len(handlesToKill))
+			"handles_count", len(handlesToKill),
+			"launched_count", launchedCount)
 	}
 }
 
@@ -332,6 +349,22 @@ func (bh *ButtonHandler) executeDelay(ctx context.Context, step *ActionStep) err
 	case <-time.After(time.Duration(step.Ms) * time.Millisecond):
 		return nil
 	}
+}
+
+// trackLaunchedProgram remembers a program that keeps running after its step completes, until untrackLaunchedProgram is called
+func (bh *ButtonHandler) trackLaunchedProgram(program interface{}, terminate func() error) {
+	bh.processMutex.Lock()
+	defer bh.processMutex.Unlock()
+
+	bh.launchedPrograms[program] = terminate
+}
+
+// untrackLaunchedProgram must be called once the program exits, before releasing its resources
+func (bh *ButtonHandler) untrackLaunchedProgram(program interface{}) {
+	bh.processMutex.Lock()
+	defer bh.processMutex.Unlock()
+
+	delete(bh.launchedPrograms, program)
 }
 
 // trackProcessHandle tracks a Windows process handle (syscall.Handle) for forced termination on cancel_on_reload
