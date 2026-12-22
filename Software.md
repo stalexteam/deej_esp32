@@ -52,7 +52,7 @@ The software reads configuration from `config.yaml` in the same directory as the
 
 ### Automatic Reconnection
 
-If the connection is lost (UART or SSE), deej automatically attempts to reconnect every 2 seconds.
+If the connection is lost (UART or SSE), deej automatically attempts to reconnect every 2 seconds. This also applies to the first connection, so deej can be started along with the system before the serial port or the network is ready.
 
 ### Hot-Reload Configuration
 

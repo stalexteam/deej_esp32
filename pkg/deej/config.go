@@ -162,7 +162,8 @@ func (cc *CanonicalConfig) Load() error {
 
 // SubscribeToChanges allows external components to receive updates when the config is reloaded
 func (cc *CanonicalConfig) SubscribeToChanges() chan bool {
-	c := make(chan bool)
+	// buffered, so that a consumer that's busy handling the previous reload doesn't miss this one
+	c := make(chan bool, 1)
 	cc.reloadConsumers = append(cc.reloadConsumers, c)
 
 	return c
@@ -184,8 +185,8 @@ func (cc *CanonicalConfig) WatchConfigFileChanges() {
 	cc.userConfig.WatchConfig()
 	cc.userConfig.OnConfigChange(func(event fsnotify.Event) {
 
-		// when we get a write event...
-		if event.Op&fsnotify.Write == fsnotify.Write {
+		// when we get a write event (or a create event, as some editors replace the file instead of writing to it)...
+		if event.Op&(fsnotify.Write|fsnotify.Create) != 0 {
 
 			now := time.Now()
 
@@ -261,7 +262,8 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 	cc.InvertSwitches = cc.userConfig.GetBool(configKey_InvertSwitches)
 
 	// Load slider override map
-	cc.SliderOverride = make(map[int]int)
+	// (only assign it once it's complete, since the current one might be in use by other goroutines)
+	sliderOverride := make(map[int]int)
 	overrideMap := cc.userConfig.GetStringMap(configKey_SliderOverride)
 	for sliderIdxString, value := range overrideMap {
 		sliderIdx, err := strconv.Atoi(sliderIdxString)
@@ -309,8 +311,9 @@ func (cc *CanonicalConfig) populateFromVipers() error {
 			}
 		}
 
-		cc.SliderOverride[sliderIdx] = percent
+		sliderOverride[sliderIdx] = percent
 	}
+	cc.SliderOverride = sliderOverride
 
 	cc.logger.Debug("Populated config fields from vipers")
 

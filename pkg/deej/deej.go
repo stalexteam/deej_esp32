@@ -3,6 +3,7 @@
 package deej
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,14 +29,39 @@ const (
 	configReloadStopDelay = 50 * time.Millisecond
 
 	// Timeout for waiting for interface to stop during switching
-	interfaceStopTimeout = 500 * time.Millisecond
+	interfaceStopTimeout = 2 * time.Second
+
+	// Delay between attempts to establish the first connection
+	firstConnectRetryDelay = 2 * time.Second
+
+	// Notify the user after this many failed attempts to establish the first connection. When starting along
+	// with the system, the first ones can fail simply because the serial port or the network isn't ready yet
+	firstConnectNotifyAttempt = 3
+
+	// Give up on a busy serial port after this many attempts
+	busyPortMaxAttempts = 5
 )
 
 // IOInterface defines the common interface for all I/O implementations (Serial, SSE, etc.)
 type IOInterface interface {
 	Start() error
 	Stop()
-	WaitForStop(timeout time.Duration) bool // Wait for connection to be fully stopped (optional, returns false if not implemented)
+	WaitForStop(timeout time.Duration) bool // Wait for connection to be fully stopped, returns false on timeout
+}
+
+// ioSettings are the parts of the config that determine how we connect to the mixer
+type ioSettings struct {
+	serialPort string
+	serialBaud int
+	sseURL     string
+}
+
+func (s ioSettings) serialConfigured() bool {
+	return s.serialPort != "" && s.serialBaud != 0
+}
+
+func (s ioSettings) sseConfigured() bool {
+	return s.sseURL != ""
 }
 
 var (
@@ -51,7 +77,6 @@ type Deej struct {
 	config   *CanonicalConfig
 	serial   *SerialIO
 	sse      *SseIO
-	io       IOInterface // active I/O interface (serial or sse)
 	sessions *sessionMap
 
 	stopChannel chan bool
@@ -61,7 +86,12 @@ type Deej struct {
 	stopped     atomic.Bool // Set to true once shutdown begins
 
 	// Synchronization for I/O operations
-	ioMutex sync.Mutex // Protects io field and startIO() calls
+	ioMutex      sync.Mutex    // Held while starting or switching I/O interfaces
+	ioGeneration atomic.Uint64 // Incremented to make previous connectIO loops give up
+
+	ioStateMutex     sync.Mutex  // Protects the fields below
+	activeIOSettings ioSettings  // settings used by the latest attempt to connect
+	activeIO         IOInterface // interface used by the latest attempt to connect
 
 	// State storage for SSE server
 	stateMutex      sync.RWMutex                      // Protects state maps
@@ -94,7 +124,7 @@ func NewDeej(logger *zap.SugaredLogger, verbose bool) (*Deej, error) {
 		logger:          logger,
 		notifier:        notifier,
 		config:          config,
-		stopChannel:     make(chan bool),
+		stopChannel:     make(chan bool, 1), // buffered, so that a signal sent before run() waits for it isn't lost
 		verbose:         verbose,
 		sensorStates:    make(map[string]map[string]interface{}),
 		switchStates:    make(map[string]map[string]interface{}),
@@ -217,7 +247,7 @@ func (d *Deej) run() {
 	d.setupOnConfigReload()
 
 	// connect to the SERIAL/SSE endpoint for the first time
-	go d.startIO()
+	go d.connectIO(d.ioGeneration.Add(1))
 
 	// start SSE server if configured
 	if d.config.ConnectionInfo.SSE_RELAY_PORT > 0 {
@@ -260,16 +290,9 @@ func (d *Deej) stop() error {
 
 	d.config.StopWatchingConfigFile()
 
-	// Stop I/O interface and wait for it to fully stop
-	if d.io != nil {
-		d.io.Stop()
-		// Wait for interface to fully stop with timeout
-		if d.io.WaitForStop(interfaceStopTimeout) {
-			d.logger.Debug("I/O interface stopped successfully")
-		} else {
-			d.logger.Warn("I/O interface did not stop within timeout, proceeding anyway")
-		}
-	}
+	// Stop all I/O and wait for it to fully stop
+	d.ioGeneration.Add(1)
+	d.stopIO()
 
 	// Cancel all running button actions
 	if d.buttonHandler != nil {
@@ -475,77 +498,172 @@ func (d *Deej) GetSwitchState(switchID int) (bool, bool) {
 	return state, ok
 }
 
-// startIO starts the appropriate I/O interface based on configuration
-func (d *Deej) startIO() {
-	d.ioMutex.Lock()
-	defer d.ioMutex.Unlock()
-
-	serialConfigured := d.config.ConnectionInfo.SERIAL_Port != "" && d.config.ConnectionInfo.SERIAL_BaudRate != 0
-	sseConfigured := d.config.ConnectionInfo.SSE_URL != ""
-
-	if !serialConfigured && !sseConfigured {
-		d.logger.Warnw("No I/O interface configured", "error", "neither serial nor SSE configured")
-		d.notifier.Notify("No I/O interface configured!", "Please set up either a serial port or an SSE URL in the configuration.")
-		d.signalStop()
-		return
-	}
-
-	// Choose I/O interface based on configuration
-	if serialConfigured {
-		d.io = d.serial
-		if err := d.serial.Start(); err != nil {
-			d.logger.Warnw("Failed to start first-time serial connection", "error", err)
-
-			if errors.Is(err, os.ErrPermission) { // If the port is busy, that's because something else is connected - notify and quit
-				d.logger.Warnw("Serial port seems busy, notifying user and closing", "comPort", d.config.ConnectionInfo.SERIAL_Port)
-				d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", d.config.ConnectionInfo.SERIAL_Port), "This serial port is busy, make sure to close any serial monitor or other deej instance.")
-				d.signalStop()
-				return // no need to try SSE if serial is explicitly configured && busy
-
-			} else if errors.Is(err, os.ErrNotExist) { // also notify if the COM port they gave isn't found, maybe their config is wrong
-				if !sseConfigured {
-					d.logger.Warnw("Provided COM port seems wrong, notifying user and closing", "comPort", d.config.ConnectionInfo.SERIAL_Port)
-					d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", d.config.ConnectionInfo.SERIAL_Port), "This serial port doesn't exist, check your configuration and make sure it's set correctly.")
-					d.signalStop()
-					return // no need to try SSE if serial is explicitly configured && faulty
-				} else {
-					d.logger.Warnw("Provided COM port seems wrongly configured; trying SSE transport layer", "comPort", d.config.ConnectionInfo.SERIAL_Port)
-					d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", d.config.ConnectionInfo.SERIAL_Port), "Provided COM port seems wrongly configured; trying SSE transport layer")
-				}
-			}
-		} else {
-			return // Serial started successfully, no need to try SSE
-		}
-	}
-
-	if !sseConfigured {
-		d.logger.Warnw("SSE URL is empty", "error", "no URL provided in config")
-		d.signalStop()
-		return
-	}
-
-	// Fallback to SSE if serial is not configured or failed to start
-	d.io = d.sse
-	if err := d.sse.Start(); err != nil {
-		d.logger.Warnw("Failed to start first-time SSE connection", "error", err)
-
-		// User-facing hint: URL might be wrong/unreachable
-		url := d.config.ConnectionInfo.SSE_URL
-		d.notifier.Notify(
-			fmt.Sprintf("Can't connect to %s!", url), "Make sure the URL is correct and the ESPHome event stream is reachable.",
-		)
-
-		d.signalStop()
+func (d *Deej) currentIOSettings() ioSettings {
+	return ioSettings{
+		serialPort: d.config.ConnectionInfo.SERIAL_Port,
+		serialBaud: d.config.ConnectionInfo.SERIAL_BaudRate,
+		sseURL:     d.config.ConnectionInfo.SSE_URL,
 	}
 }
 
-// setupOnConfigReload handles configuration changes and switches between serial and SSE if needed
+// connectIO keeps trying to start the appropriate I/O interface until it succeeds,
+// deej is stopped, or it's superseded by another call with a newer generation
+func (d *Deej) connectIO(generation uint64) {
+	busyAttempts := 0
+
+	for attempt := 1; ; attempt++ {
+		d.ioMutex.Lock()
+
+		if d.stopped.Load() || d.ioGeneration.Load() != generation {
+			d.ioMutex.Unlock()
+			return
+		}
+
+		settings := d.currentIOSettings()
+		serialErr, sseErr, connected := d.startIO(settings)
+		d.ioMutex.Unlock()
+
+		// failures caused by being stopped are of no interest to anyone
+		if d.stopped.Load() || d.ioGeneration.Load() != generation {
+			return
+		}
+
+		if !settings.serialConfigured() && !settings.sseConfigured() {
+			d.logger.Warnw("No I/O interface configured", "error", "neither serial nor SSE configured")
+			d.notifier.Notify("No I/O interface configured!", "Please set up either a serial port or an SSE URL in the configuration.")
+			d.signalStop()
+			return
+		}
+
+		if connected {
+			if serialErr != nil {
+				d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", settings.serialPort), "Provided COM port seems wrongly configured; using SSE transport layer")
+			}
+			return
+		}
+
+		// If the port is busy, that's because something else is connected - notify and quit
+		if errors.Is(serialErr, os.ErrPermission) {
+			busyAttempts++
+
+			if busyAttempts >= busyPortMaxAttempts {
+				d.logger.Warnw("Serial port seems busy, notifying user and closing", "comPort", settings.serialPort)
+				d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", settings.serialPort), "This serial port is busy, make sure to close any serial monitor or other deej instance.")
+				d.signalStop()
+				return
+			}
+		}
+
+		if attempt == firstConnectNotifyAttempt {
+			if sseErr != nil {
+				d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", settings.sseURL), "Make sure the URL is correct and the ESPHome event stream is reachable. Will keep trying.")
+			} else if !errors.Is(serialErr, os.ErrPermission) {
+				d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", settings.serialPort), "Check your configuration and make sure the device is connected. Will keep trying.")
+			}
+		}
+
+		time.Sleep(firstConnectRetryDelay)
+	}
+}
+
+// startIO makes a single attempt to start the appropriate I/O interface based on the given settings.
+// must be called with ioMutex held
+func (d *Deej) startIO(settings ioSettings) (serialErr error, sseErr error, connected bool) {
+	if settings.serialConfigured() {
+		d.setActiveIO(settings, d.serial)
+
+		if serialErr = d.serial.Start(); serialErr == nil {
+			return nil, nil, true // Serial started successfully, no need to try SSE
+		}
+
+		d.logger.Warnw("Failed to start serial connection", "error", serialErr)
+
+		// no need to try SSE if serial is explicitly configured && busy
+		if errors.Is(serialErr, os.ErrPermission) {
+			return serialErr, nil, false
+		}
+	}
+
+	// Fallback to SSE if serial is not configured or failed to start
+	if settings.sseConfigured() {
+		d.setActiveIO(settings, d.sse)
+
+		if sseErr = d.sse.Start(); sseErr == nil {
+			return serialErr, nil, true
+		}
+
+		d.logger.Warnw("Failed to start SSE connection", "error", sseErr)
+	}
+
+	return serialErr, sseErr, false
+}
+
+func (d *Deej) setActiveIO(settings ioSettings, active IOInterface) {
+	d.ioStateMutex.Lock()
+	defer d.ioStateMutex.Unlock()
+
+	d.activeIOSettings = settings
+	d.activeIO = active
+}
+
+// stopIO stops all I/O interfaces, including attempts to start them, and waits for them to fully stop
+func (d *Deej) stopIO() {
+	d.serial.Stop()
+	d.sse.Stop()
+
+	if d.serial.WaitForStop(interfaceStopTimeout) && d.sse.WaitForStop(interfaceStopTimeout) {
+		d.logger.Debug("I/O interfaces stopped successfully")
+	} else {
+		d.logger.Warn("I/O interfaces did not stop within timeout, proceeding anyway")
+	}
+}
+
+// reloadIO reconnects if the config changes require that
+func (d *Deej) reloadIO() {
+	settings := d.currentIOSettings()
+
+	if !settings.serialConfigured() && !settings.sseConfigured() {
+		d.logger.Warn("All transport configurations removed, stopping Deej")
+		d.notifier.Notify("All transport configurations removed!", "Please configure at least one transport (Serial or SSE) in the configuration.")
+		d.signalStop()
+		return
+	}
+
+	d.ioStateMutex.Lock()
+	unchanged := settings == d.activeIOSettings
+	serialPreferred := settings.serialConfigured() && d.activeIO != d.serial
+	d.ioStateMutex.Unlock()
+
+	// even if nothing changed, a config reload is a chance to return to serial after falling back to SSE.
+	// lost connections are renewed by the interfaces themselves
+	if unchanged && !serialPreferred {
+		return
+	}
+
+	d.logger.Info("Detected change in connection parameters, renewing connection")
+
+	generation := d.ioGeneration.Add(1)
+
+	// interrupt an ongoing connection attempt, as it holds the mutex
+	d.serial.Stop()
+	d.sse.Stop()
+
+	d.ioMutex.Lock()
+	d.stopIO()
+	d.ioMutex.Unlock()
+
+	time.Sleep(configReloadStopDelay)
+
+	go d.connectIO(generation)
+}
+
+// setupOnConfigReload applies configuration changes to everything except audio sessions
 func (d *Deej) setupOnConfigReload() {
 	configReloadedChannel := d.config.SubscribeToChanges()
 
 	go func() {
-		for {
-			<-configReloadedChannel
+		// ends when the channel is closed during shutdown
+		for range configReloadedChannel {
 
 			// Update button handler configuration
 			if d.buttonHandler != nil {
@@ -599,133 +717,38 @@ func (d *Deej) setupOnConfigReload() {
 				}
 			}
 
-			// Acquire lock to prevent concurrent startIO() calls
-			d.ioMutex.Lock()
-
-			// Determine which interface should be active based on new config
-			shouldUseSerial := d.config.ConnectionInfo.SERIAL_Port != "" && d.config.ConnectionInfo.SERIAL_BaudRate != 0
-			sseConfigured := d.config.ConnectionInfo.SSE_URL != ""
-			currentIsSerial := d.io == d.serial
-
-			// Check if we need to switch interfaces or if current transport was removed
-			needsSwitch := shouldUseSerial != currentIsSerial
-			currentTransportRemoved := (currentIsSerial && !shouldUseSerial) || (!currentIsSerial && !sseConfigured)
-
-			// If we need to switch interfaces or current transport was removed, try to switch
-			if needsSwitch || currentTransportRemoved {
-				// Check if at least one transport is available
-				if !shouldUseSerial && !sseConfigured {
-					// Both transports removed - this is the only case where we stop
-					d.logger.Warnw("All transport configurations removed, stopping Deej", "wasSerial", currentIsSerial)
-					d.notifier.Notify("All transport configurations removed!", "Please configure at least one transport (Serial or SSE) in the configuration.")
-					d.ioMutex.Unlock()
-					d.signalStop()
-					continue
-				}
-
-				// At least one transport is available, switch to it
-				if currentTransportRemoved {
-					d.logger.Info("Detected removal of active transport, switching to available transport")
-				} else {
-					d.logger.Info("Detected I/O interface change in config, switching interfaces")
-				}
-
-				// Release lock before stopping interface and waiting (these operations can take time)
-				d.ioMutex.Unlock()
-
-				if d.io != nil {
-					d.io.Stop()
-					// Wait for interface to fully stop before starting new one
-					if d.io.WaitForStop(interfaceStopTimeout) {
-						d.logger.Debug("Previous interface stopped successfully")
-					} else {
-						d.logger.Warn("Previous interface did not stop within timeout, proceeding anyway")
-					}
-				}
-				<-time.After(configReloadStopDelay)
-				d.startIO() // startIO will acquire ioMutex
-			} else if d.io != nil {
-				// Same interface, but check if connection parameters changed
-				if currentIsSerial && d.serial != nil && d.serial.IsConnected() {
-					// Check if serial connection parameters changed
-					d.serial.mu.Lock()
-					currentPort := d.serial.connOptions.PortName
-					currentBaud := d.serial.connOptions.BaudRate
-					d.serial.mu.Unlock()
-
-					if d.config.ConnectionInfo.SERIAL_Port != currentPort ||
-						uint(d.config.ConnectionInfo.SERIAL_BaudRate) != currentBaud {
-						d.logger.Info("Detected change in serial connection parameters, renewing connection")
-						// Release ioMutex before stopping and starting (these operations can take time)
-						d.ioMutex.Unlock()
-						d.serial.Stop()
-						<-time.After(configReloadStopDelay)
-						if err := d.serial.Start(); err != nil {
-							d.logger.Warnw("Failed to renew serial connection after parameter change", "error", err)
-						} else {
-							d.logger.Debug("Renewed serial connection successfully")
-						}
-					} else {
-						d.ioMutex.Unlock()
-					}
-				} else if !currentIsSerial && d.sse != nil {
-					// Check if SSE URL changed or if we need to connect
-					d.sse.mu.Lock()
-					currentSSEURL := d.sse.currentURL
-					d.sse.mu.Unlock()
-					newSSEURL := d.config.ConnectionInfo.SSE_URL
-					isConnected := atomic.LoadInt32(&d.sse.connected) == 1
-
-					if currentSSEURL != newSSEURL {
-						if isConnected {
-							d.logger.Info("Detected change in SSE URL, renewing connection", "old", currentSSEURL, "new", newSSEURL)
-							// Release ioMutex before stopping and starting (these operations can take time)
-							d.ioMutex.Unlock()
-							d.sse.Stop()
-							<-time.After(configReloadStopDelay)
-							if err := d.sse.Start(); err != nil {
-								d.logger.Warnw("Failed to renew SSE connection after URL change", "error", err)
-							} else {
-								d.logger.Debug("Renewed SSE connection successfully")
-							}
-						} else if newSSEURL != "" {
-							// Not connected but URL is set, try to connect
-							d.logger.Info("SSE not connected but URL configured, attempting connection", "url", newSSEURL)
-							// Release ioMutex before starting (this operation can take time)
-							d.ioMutex.Unlock()
-							<-time.After(configReloadStopDelay)
-							if err := d.sse.Start(); err != nil {
-								d.logger.Warnw("Failed to start SSE connection", "error", err)
-							} else {
-								d.logger.Debug("SSE connection started successfully")
-							}
-						} else {
-							d.ioMutex.Unlock()
-						}
-					} else {
-						// URL unchanged
-						if !isConnected && newSSEURL != "" {
-							// URL unchanged but not connected, try to connect
-							d.logger.Info("SSE URL unchanged but not connected, attempting connection", "url", newSSEURL)
-							// Release ioMutex before starting (this operation can take time)
-							d.ioMutex.Unlock()
-							<-time.After(configReloadStopDelay)
-							if err := d.sse.Start(); err != nil {
-								d.logger.Warnw("Failed to start SSE connection", "error", err)
-							} else {
-								d.logger.Debug("SSE connection started successfully")
-							}
-						} else {
-							d.logger.Debug("SSE URL unchanged and connection active, skipping reconnection")
-							d.ioMutex.Unlock()
-						}
-					}
-				} else {
-					d.ioMutex.Unlock()
-				}
-			} else {
-				d.ioMutex.Unlock()
-			}
+			d.reloadIO()
 		}
 	}()
+}
+
+// sleepContext waits for the given duration. returns false if the context was cancelled in the meantime
+func sleepContext(ctx context.Context, duration time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(duration):
+		return true
+	}
+}
+
+// waitForDone waits for a channel to be closed. returns false on timeout, a nil channel means there's nothing to wait for
+func waitForDone(done <-chan struct{}, timeout time.Duration) bool {
+	if done == nil {
+		return true
+	}
+
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+	}
+
+	// both could've been ready
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
