@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -19,14 +20,20 @@ type SseServer struct {
 	logger *zap.SugaredLogger
 	server *http.Server
 
-	stopChannel chan bool
-	running     int32 // Atomic flag: 1 = running, 0 = stopped
+	stopChannel chan struct{} // Closed to stop the current run of the server (protected by portMutex)
+	running     int32         // Atomic flag: 1 = running, 0 = stopped
+
+	// Events waiting to be sent to all clients
+	broadcastChannel chan eventsource.Event
+
+	// Encoders don't support concurrent use, so this is held while sending anything to clients
+	sendMutex sync.Mutex
 
 	// ConnectionManager manages all active SSE connections
 	manager *eventsource.ConnectionManager
 
 	// Event counter for SSE id field
-	eventID int64
+	eventID atomic.Int64
 
 	// Current port (for tracking changes)
 	currentPort int
@@ -39,7 +46,62 @@ const (
 
 	// Ping interval
 	pingInterval = 10 * time.Second
+
+	// How long a client can be unresponsive before it's disconnected
+	clientWriteTimeout = 5 * time.Second
+
+	// How many events can wait for slow clients before new ones are dropped
+	broadcastQueueSize = 256
 )
+
+// clientResponseWriter makes it safe to send events to a client from outside of its HTTP handler:
+//   - writing to an unresponsive client (i.e. a PC that went to sleep) fails after a while,
+//     instead of blocking until the OS gives up on the connection
+//   - writing after the handler has returned fails. net/http would panic in that case,
+//     which happens if the client disconnects while an event is being sent
+type clientResponseWriter struct {
+	http.ResponseWriter
+	controller *http.ResponseController
+
+	lock   sync.Mutex
+	closed bool
+}
+
+func newClientResponseWriter(w http.ResponseWriter) *clientResponseWriter {
+	return &clientResponseWriter{ResponseWriter: w, controller: http.NewResponseController(w)}
+}
+
+func (w *clientResponseWriter) Write(p []byte) (int, error) {
+	w.lock.Lock()
+	defer w.lock.Unlock()
+
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
+
+	_ = w.controller.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *clientResponseWriter) Flush() {
+	w.lock.Lock()
+	defer w.lock.Unlock()
+
+	if w.closed {
+		return
+	}
+
+	_ = w.controller.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
+	_ = w.controller.Flush()
+}
+
+// finish must be called before the HTTP handler returns
+func (w *clientResponseWriter) finish() {
+	w.lock.Lock()
+	defer w.lock.Unlock()
+
+	w.closed = true
+}
 
 // NewSseServer creates a new SSE server instance
 func NewSseServer(deej *Deej, logger *zap.SugaredLogger) (*SseServer, error) {
@@ -63,10 +125,10 @@ func NewSseServer(deej *Deej, logger *zap.SugaredLogger) (*SseServer, error) {
 	srv := &SseServer{
 		deej:        deej,
 		logger:      logger,
-		stopChannel: make(chan bool),
 		manager:     manager,
-		eventID:     1,
 		currentPort: 0,
+
+		broadcastChannel: make(chan eventsource.Event, broadcastQueueSize),
 	}
 
 	logger.Debug("Created SSE server instance")
@@ -100,59 +162,23 @@ func (srv *SseServer) Start() error {
 		time.Sleep(100 * time.Millisecond)
 	}
 
+	stopChannel := make(chan struct{})
+
 	// Create handler using HandlerV2 with ConnectionManager
 	handler := eventsource.HandlerV2(func(
 		info *eventsource.ConnectionInfo,
 		encoder *eventsource.Encoder,
 		stop <-chan bool,
 	) {
-		// Send initial retry timeout (as per ESP32 format)
-		if err := encoder.SetRetry(sseRetryTimeout); err != nil {
-			if eventsource.IsConnectionError(err) {
-				srv.logger.Debugw("Error sending retry, connection closed", "error", err)
-			} else {
-				srv.logger.Debugw("Error sending retry field", "error", err)
-			}
+		if !srv.greetClient(encoder) {
 			return
 		}
-
-		// Send ping event with metadata (as per ESP32 format: retry, then id, then ping)
-		pingID := atomic.AddInt64(&srv.eventID, 1)
-		pingData := map[string]interface{}{
-			"title":   "Mixer",
-			"comment": "",
-			"ota":     false,
-			"log":     false,
-			"lang":    "en",
-		}
-		pingDataJSON, err := json.Marshal(pingData)
-		if err != nil {
-			srv.logger.Warnw("Failed to marshal ping data", "error", err)
-			return
-		}
-
-		pingEvent := eventsource.Event{
-			ID:   fmt.Sprintf("%d", pingID),
-			Type: "ping",
-			Data: pingDataJSON,
-		}
-		if err := encoder.Encode(pingEvent); err != nil {
-			if eventsource.IsConnectionError(err) {
-				srv.logger.Debugw("Error sending ping, connection closed", "error", err)
-			} else {
-				srv.logger.Debugw("Error sending ping event", "error", err)
-			}
-			return
-		}
-
-		// Send all known states to the new client (minimal format: only id and value)
-		srv.sendAllStatesToEncoder(encoder)
 
 		// Wait for client disconnect or server stop
 		select {
 		case <-stop:
 			return
-		case <-srv.stopChannel:
+		case <-stopChannel:
 			return
 		}
 	})
@@ -162,32 +188,89 @@ func (srv *SseServer) Start() error {
 
 	mux := http.NewServeMux()
 	// Handle any URL path - all paths will serve SSE stream
-	mux.HandleFunc("/", handlerWithManager.ServeHTTP)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writer := newClientResponseWriter(w)
+		defer writer.finish()
+
+		handlerWithManager.ServeHTTP(writer, r)
+	})
 
 	addr := fmt.Sprintf(":%d", port)
-	srv.server = &http.Server{
+	server := &http.Server{
 		Addr:    addr,
 		Handler: mux,
 	}
+	srv.server = server
 
 	srv.portMutex.Lock()
 	srv.currentPort = port
+	srv.stopChannel = stopChannel
 	srv.portMutex.Unlock()
 
 	atomic.StoreInt32(&srv.running, 1)
 
 	go func() {
 		srv.logger.Infow("Starting SSE server", "addr", addr)
-		if err := srv.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			srv.logger.Errorw("SSE server error", "error", err)
 			atomic.StoreInt32(&srv.running, 0)
 		}
 	}()
 
-	// Start ping goroutine
-	go srv.pingLoop()
+	// Start goroutine sending events and pings
+	go srv.sendLoop(stopChannel)
 
 	return nil
+}
+
+// greetClient sends everything a new client needs to know. returns false if that failed
+func (srv *SseServer) greetClient(encoder *eventsource.Encoder) bool {
+	srv.sendMutex.Lock()
+	defer srv.sendMutex.Unlock()
+
+	// Send initial retry timeout (as per ESP32 format)
+	if err := encoder.SetRetry(sseRetryTimeout); err != nil {
+		if eventsource.IsConnectionError(err) {
+			srv.logger.Debugw("Error sending retry, connection closed", "error", err)
+		} else {
+			srv.logger.Debugw("Error sending retry field", "error", err)
+		}
+		return false
+	}
+
+	// Send ping event with metadata (as per ESP32 format: retry, then id, then ping)
+	pingID := srv.eventID.Add(1)
+	pingData := map[string]interface{}{
+		"title":   "Mixer",
+		"comment": "",
+		"ota":     false,
+		"log":     false,
+		"lang":    "en",
+	}
+	pingDataJSON, err := json.Marshal(pingData)
+	if err != nil {
+		srv.logger.Warnw("Failed to marshal ping data", "error", err)
+		return false
+	}
+
+	pingEvent := eventsource.Event{
+		ID:   fmt.Sprintf("%d", pingID),
+		Type: "ping",
+		Data: pingDataJSON,
+	}
+	if err := encoder.Encode(pingEvent); err != nil {
+		if eventsource.IsConnectionError(err) {
+			srv.logger.Debugw("Error sending ping, connection closed", "error", err)
+		} else {
+			srv.logger.Debugw("Error sending ping event", "error", err)
+		}
+		return false
+	}
+
+	// Send all known states to the new client (minimal format: only id and value)
+	srv.sendAllStatesToEncoder(encoder)
+
+	return true
 }
 
 // Stop stops the SSE server
@@ -199,10 +282,12 @@ func (srv *SseServer) Stop() {
 	srv.logger.Debug("Stopping SSE server")
 
 	// Signal stop
-	select {
-	case srv.stopChannel <- true:
-	default:
+	srv.portMutex.Lock()
+	if srv.stopChannel != nil {
+		close(srv.stopChannel)
+		srv.stopChannel = nil
 	}
+	srv.portMutex.Unlock()
 
 	// Close all connections using ConnectionManager
 	if srv.manager != nil {
@@ -278,7 +363,7 @@ func (srv *SseServer) sendAllStatesToEncoder(encoder *eventsource.Encoder) {
 // sendStateToEncoder sends a state event to an encoder
 // Uses minimal format: only id and value (as per requirement)
 func (srv *SseServer) sendStateToEncoder(encoder *eventsource.Encoder, id string, state map[string]interface{}) {
-	eventID := atomic.AddInt64(&srv.eventID, 1)
+	eventID := srv.eventID.Add(1)
 
 	// Create minimal format with only id and value (no state field needed)
 	minimalState := map[string]interface{}{
@@ -342,31 +427,43 @@ func (srv *SseServer) NotifyStateChange(id string, state map[string]interface{})
 		return
 	}
 
-	eventID := atomic.AddInt64(&srv.eventID, 1)
+	eventID := srv.eventID.Add(1)
 	event := eventsource.Event{
 		ID:   fmt.Sprintf("%d", eventID),
 		Type: "state",
 		Data: stateJSON,
 	}
 
-	// Use ConnectionManager.Broadcast to send to all clients
-	if err := srv.manager.Broadcast(event); err != nil {
-		if eventsource.IsConnectionError(err) {
-			srv.logger.Debugw("Some connections failed during broadcast", "error", err)
-		}
-		// ConnectionManager automatically removes failed connections
+	// This is called while handling events from the mixer, so never wait for clients here
+	select {
+	case srv.broadcastChannel <- event:
+	default:
+		srv.logger.Debugw("Clients are too slow, dropping event", "id", id)
 	}
 }
 
-// pingLoop sends ping events periodically to all clients
-func (srv *SseServer) pingLoop() {
+// broadcast sends an event to all clients. blocks until it's sent
+func (srv *SseServer) broadcast(event eventsource.Event) {
+	srv.sendMutex.Lock()
+	defer srv.sendMutex.Unlock()
+
+	// ConnectionManager automatically removes failed connections
+	if err := srv.manager.Broadcast(event); err != nil && eventsource.IsConnectionError(err) {
+		srv.logger.Debugw("Some connections failed during broadcast", "error", err)
+	}
+}
+
+// sendLoop sends queued events and periodic pings to all clients
+func (srv *SseServer) sendLoop(stopChannel <-chan struct{}) {
 	ticker := time.NewTicker(pingInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-srv.stopChannel:
+		case <-stopChannel:
 			return
+		case event := <-srv.broadcastChannel:
+			srv.broadcast(event)
 		case <-ticker.C:
 			if atomic.LoadInt32(&srv.running) == 0 {
 				return
@@ -390,20 +487,14 @@ func (srv *SseServer) pingLoop() {
 				continue
 			}
 
-			eventID := atomic.AddInt64(&srv.eventID, 1)
+			eventID := srv.eventID.Add(1)
 			event := eventsource.Event{
 				ID:   fmt.Sprintf("%d", eventID),
 				Type: "ping",
 				Data: dataJSON,
 			}
 
-			// Use ConnectionManager.Broadcast to send ping to all clients
-			if err := srv.manager.Broadcast(event); err != nil {
-				if eventsource.IsConnectionError(err) {
-					srv.logger.Debugw("Some connections failed during ping broadcast", "error", err)
-				}
-				// ConnectionManager automatically removes failed connections
-			}
+			srv.broadcast(event)
 		}
 	}
 }

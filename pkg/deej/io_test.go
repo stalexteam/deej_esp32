@@ -8,9 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	eventsource "github.com/stalexteam/eventsource_go"
 	"go.uber.org/zap"
 )
 
@@ -155,6 +157,67 @@ func TestStopInterruptsUnresponsiveSSE(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Start wasn't interrupted")
+	}
+}
+
+func TestStalledRelayClientDoesNotBlockSliders(t *testing.T) {
+	d := newIOTestDeej(t, &fakeFinder{})
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+
+	d.config.ConnectionInfo.SSE_RELAY_PORT = port
+	if err := d.sseServer.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer d.sseServer.Stop()
+
+	// a client that never reads anything
+	var conn net.Conn
+	eventually(t, "relay to listen", func() bool {
+		conn, err = net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		return err == nil
+	})
+	defer conn.Close()
+	_ = conn.(*net.TCPConn).SetReadBuffer(1024)
+	fmt.Fprintf(conn, "GET /events HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n\r\n")
+	eventually(t, "client to connect", func() bool { return d.sseServer.manager.Count() == 1 })
+
+	payload := map[string]interface{}{"value": strings.Repeat("x", 100_000)}
+	start := time.Now()
+	for i := 0; i < 1000; i++ {
+		d.sseServer.NotifyStateChange("sensor-pot0", payload)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("notifying took %v", elapsed)
+	}
+}
+
+// net/http panics when writing to a client whose handler has already returned
+func TestRelayClientDisconnectingDuringBroadcast(t *testing.T) {
+	d := newIOTestDeej(t, &fakeFinder{})
+
+	recorder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writer := newClientResponseWriter(w)
+		encoder := eventsource.NewEncoderWithRequest(writer, r)
+		d.sseServer.manager.Register(encoder, &eventsource.ConnectionInfo{Request: r})
+		writer.finish()
+	}))
+	defer recorder.Close()
+
+	response, err := http.Get(recorder.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+
+	d.sseServer.broadcast(eventsource.Event{Type: "state", Data: []byte(strings.Repeat("x", 100_000))})
+	if n := d.sseServer.manager.Count(); n != 0 {
+		t.Fatalf("disconnected client is still registered (%d)", n)
 	}
 }
 
