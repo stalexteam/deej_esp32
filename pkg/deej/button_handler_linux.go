@@ -298,11 +298,6 @@ func terminateProcessHandleImpl(hProcess interface{}) error {
 	return fmt.Errorf("process handles not supported on Linux")
 }
 
-// closeProcessHandleImpl closes a process handle (Linux implementation - no-op)
-func closeProcessHandleImpl(hProcess interface{}) {
-	// On Linux, we don't use process handles, so this is a no-op
-}
-
 // isPermissionError checks if an error is a permission error
 func isPermissionError(err error) bool {
 	if err == nil {

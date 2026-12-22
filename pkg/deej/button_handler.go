@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"runtime"
 	"sync"
 	"time"
 
@@ -51,6 +52,7 @@ type ButtonHandler struct {
 	configMutex    sync.RWMutex                  // Protects config field
 	runningActions map[string]context.CancelFunc // Active action contexts keyed by "buttonID_actionType" (protected by actionsMutex)
 	actionsMutex   sync.RWMutex                  // Protects runningActions map
+	actionCounter  uint64                        // Used to generate unique keys for non-exclusive actions (protected by actionsMutex)
 	// Tracked processes for forced termination on cancel_on_reload
 	trackedProcesses map[string]*exec.Cmd   // Linux: tracked exec.Cmd processes (protected by processMutex)
 	trackedHandles   map[string]interface{} // Windows: tracked syscall.Handle (stored as interface{} for build tag compatibility, protected by processMutex)
@@ -110,18 +112,12 @@ func (bh *ButtonHandler) CancelAllActions() {
 	}
 
 	// Force terminate all tracked processes
+	// (the mutex is held throughout, because handles are closed by the actions that own them right after untracking)
 	bh.processMutex.Lock()
-	processesToKill := make(map[string]*exec.Cmd)
-	handlesToKill := make(map[string]interface{})
-	for key, cmd := range bh.trackedProcesses {
-		processesToKill[key] = cmd
-	}
-	for key, handle := range bh.trackedHandles {
-		handlesToKill[key] = handle
-	}
+	processesToKill := bh.trackedProcesses
+	handlesToKill := bh.trackedHandles
 	bh.trackedProcesses = make(map[string]*exec.Cmd)
 	bh.trackedHandles = make(map[string]interface{})
-	bh.processMutex.Unlock()
 
 	// Kill Linux processes
 	for key, cmd := range processesToKill {
@@ -132,15 +128,13 @@ func (bh *ButtonHandler) CancelAllActions() {
 	}
 
 	// Kill Windows processes (handled by platform-specific code)
-	if len(handlesToKill) > 0 {
-		for key, handle := range handlesToKill {
-			bh.logger.Debugw("Force terminating tracked process handle", "key", key)
-			if err := terminateProcessHandleImpl(handle); err != nil {
-				bh.logger.Warnw("Failed to terminate process handle", "key", key, "error", err)
-			}
-			closeProcessHandleImpl(handle)
+	for key, handle := range handlesToKill {
+		bh.logger.Debugw("Force terminating tracked process handle", "key", key)
+		if err := terminateProcessHandleImpl(handle); err != nil {
+			bh.logger.Warnw("Failed to terminate process handle", "key", key, "error", err)
 		}
 	}
+	bh.processMutex.Unlock()
 
 	if count > 0 || len(processesToKill) > 0 || len(handlesToKill) > 0 {
 		bh.logger.Infow("Cancelled running button actions and terminated processes",
@@ -225,6 +219,11 @@ func (bh *ButtonHandler) HandleButtonPress(buttonID int, actionType string) erro
 
 	// Track the action (track ALL actions, not just exclusive, for cancellation on reload)
 	bh.actionsMutex.Lock()
+	if !exclusive {
+		// the same action can already be running, so it needs a key of its own to be cancellable
+		bh.actionCounter++
+		key = fmt.Sprintf("%s#%d", key, bh.actionCounter)
+	}
 	bh.runningActions[key] = cancel
 	bh.actionsMutex.Unlock()
 
@@ -244,6 +243,10 @@ func (bh *ButtonHandler) HandleButtonPress(buttonID int, actionType string) erro
 			// Cancel context to signal completion
 			cancel()
 		}()
+
+		// COM initialization and attached thread input (used on Windows) are both bound to the current OS thread
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 
 		err := bh.executeAction(ctx, steps, buttonID, actionType, key)
 		if err != nil {

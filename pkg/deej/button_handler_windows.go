@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -30,7 +31,6 @@ var (
 	procWaitForSingleObject      = modkernel32.NewProc("WaitForSingleObject")
 	procTerminateProcess         = modkernel32.NewProc("TerminateProcess")
 	procGetProcessId             = modkernel32.NewProc("GetProcessId")
-	procGetLastError             = modkernel32.NewProc("GetLastError")
 	procCloseHandle              = modkernel32.NewProc("CloseHandle")
 	procCoInitializeEx           = modole32.NewProc("CoInitializeEx")
 	procCoUninitialize           = modole32.NewProc("CoUninitialize")
@@ -58,7 +58,7 @@ const (
 	COINIT_APARTMENTTHREADED = 0x2
 	COINIT_DISABLE_OLE1DDE   = 0x4
 	S_OK                     = 0x0
-	RPC_E_CHANGED_MODE       = 0x80010106
+	S_FALSE                  = 0x1
 	WM_NULL                  = 0x0000
 	SMTO_ABORTIFHUNG         = 0x0002
 	SMTO_BLOCK               = 0x0001
@@ -477,62 +477,62 @@ func sendVirtualKey(vk uintptr) {
 	procKeybdEvent.Call(vk, 0, KEYEVENTF_KEYUP, 0)
 }
 
-// findWindowByPID finds the main window belonging to the specified process ID
-// Prefers windows without a parent (top-level windows) and logs all found windows for debugging
-func findWindowByPID(pid int, titleFilter string, logger *zap.SugaredLogger) win.HWND {
-	var foundWindow win.HWND
-	var candidateWindows []win.HWND
-	targetPID := uint32(pid)
+var (
+	enumWindowsLock    sync.Mutex // held while enumerating windows, protects enumeratedWindows
+	enumeratedWindows  []win.HWND
+	procEnumWindows    = moduser32.NewProc("EnumWindows")
+	enumWindowsHandler = syscall.NewCallback(func(hwnd win.HWND, lParam uintptr) uintptr {
+		enumeratedWindows = append(enumeratedWindows, hwnd)
+		return 1 // Continue enumeration
+	})
+)
 
-	// Callback function for EnumWindows
-	enumProc := syscall.NewCallback(func(hwnd win.HWND, lParam uintptr) uintptr {
+// listWindows returns all top-level windows.
+// callbacks passed to windows are never freed, and the process is killed by the Go runtime after creating 2000 of them.
+// so there's a single one for all enumerations
+func listWindows() []win.HWND {
+	enumWindowsLock.Lock()
+	defer enumWindowsLock.Unlock()
+
+	enumeratedWindows = nil
+	procEnumWindows.Call(enumWindowsHandler, 0)
+
+	return enumeratedWindows
+}
+
+// findWindowByPID finds the main window belonging to the specified process ID
+// Prefers windows without a parent (top-level windows), but accepts any visible window
+func findWindowByPID(pid int, titleFilter string, logger *zap.SugaredLogger) win.HWND {
+	var candidate win.HWND
+
+	for _, hwnd := range listWindows() {
 		var windowPID uint32
 		win.GetWindowThreadProcessId(hwnd, &windowPID)
 
-		// Check if this window belongs to our process
-		if windowPID == targetPID {
-			parent := win.GetParent(hwnd)
-			isTopLevel := parent == 0
-			isVisible := win.IsWindowVisible(hwnd)
-
-			// Check if window is visible (required for user interaction)
-			if isVisible {
-				// If title filter is specified, check window title
-				titleMatches := true
-				if titleFilter != "" {
-					title := getWindowTitle(hwnd)
-					titleMatches = strings.Contains(strings.ToLower(title), strings.ToLower(titleFilter))
-				}
-
-				// Collect candidate windows (visible windows)
-				if titleMatches {
-					candidateWindows = append(candidateWindows, hwnd)
-
-					// Prefer top-level windows (main windows), but accept any visible window
-					if isTopLevel && foundWindow == 0 {
-						foundWindow = hwnd
-					}
-				}
-			}
+		// Window must belong to our process and be visible (required for user interaction)
+		if windowPID != uint32(pid) || !win.IsWindowVisible(hwnd) {
+			continue
 		}
-		return 1 // Continue enumeration
-	})
 
-	// Enumerate all top-level windows using user32.dll EnumWindows
-	moduser32 := syscall.NewLazyDLL("user32.dll")
-	procEnumWindows := moduser32.NewProc("EnumWindows")
-	procEnumWindows.Call(uintptr(enumProc), 0)
+		// If title filter is specified, check window title
+		if titleFilter != "" && !strings.Contains(strings.ToLower(getWindowTitle(hwnd)), strings.ToLower(titleFilter)) {
+			continue
+		}
 
-	// If no top-level window found, use first candidate (any visible window)
-	if foundWindow == 0 && len(candidateWindows) > 0 {
-		foundWindow = candidateWindows[0]
+		if win.GetParent(hwnd) == 0 {
+			return hwnd
+		}
+
+		if candidate == 0 {
+			candidate = hwnd
+		}
 	}
 
-	if foundWindow == 0 {
-		logger.Debugw("No window found for process", "pid", pid, "candidates", len(candidateWindows))
+	if candidate == 0 {
+		logger.Debugw("No window found for process", "pid", pid)
 	}
 
-	return foundWindow
+	return candidate
 }
 
 // getWindowTitle retrieves the title of a window
@@ -654,9 +654,10 @@ func executeActionPlatform(ctx context.Context, step *ActionStep, buttonID int, 
 	}
 
 	// Initialize COM for current thread (required for ShellExecuteEx)
-	// Following Pascal code: NeedUnitialize := Assigned(CoInitializeEx) and Succeeded(CoInitializeEx(...))
+	// The calling goroutine is locked to its thread. Only successful calls (including S_FALSE, which means that COM
+	// was already initialized) must be balanced by CoUninitialize
 	hr, _, _ := procCoInitializeEx.Call(0, COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE)
-	needUninitialize := hr == S_OK || hr == RPC_E_CHANGED_MODE // S_OK or RPC_E_CHANGED_MODE (already initialized)
+	needUninitialize := hr == S_OK || hr == S_FALSE
 	if needUninitialize {
 		defer procCoUninitialize.Call()
 	}
@@ -704,19 +705,12 @@ func executeActionPlatform(ctx context.Context, step *ActionStep, buttonID int, 
 		"size", sei.size)
 
 	// Call ShellExecuteExW
-	status, _, _ := procShellExecuteEx.Call(uintptr(unsafe.Pointer(&sei)))
+	status, _, callErr := procShellExecuteEx.Call(uintptr(unsafe.Pointer(&sei)))
 
 	if status == 0 {
-		// Get detailed error using GetLastError
-		errCode, _, _ := procGetLastError.Call()
-		err := syscall.Errno(errCode)
+		bh.logger.Debugw("ShellExecuteEx failed", "app", step.App, "error", callErr)
 
-		bh.logger.Debugw("ShellExecuteEx failed",
-			"app", step.App,
-			"error_code", errCode,
-			"error", err)
-
-		return fmt.Errorf("ShellExecuteEx failed: %w", err)
+		return fmt.Errorf("ShellExecuteEx failed: %w", callErr)
 	}
 
 	// Check if process handle was returned
@@ -728,13 +722,19 @@ func executeActionPlatform(ctx context.Context, step *ActionStep, buttonID int, 
 
 	// Track the process handle so it can be terminated on CancelAllActions or config reload
 	bh.trackProcessHandle(key, sei.hProcess)
-	// Ensure the handle is untracked when this function exits (whether success or error)
-	defer bh.untrackProcessHandle(key, sei.hProcess)
 
-	// Track if handle has been closed to avoid double-close
-	handleClosed := false
+	// Ensure the handle is untracked and closed when this function exits (whether success or error),
+	// in that order. Unless closing it is left to a goroutine waiting for the process to exit
+	closeInBackground := false
 	defer func() {
-		if !handleClosed {
+		bh.untrackProcessHandle(key, sei.hProcess)
+
+		if closeInBackground {
+			go func() {
+				_ = waitForProcess(context.Background(), sei.hProcess)
+				closeHandle(sei.hProcess)
+			}()
+		} else {
 			closeHandle(sei.hProcess)
 		}
 	}()
@@ -780,33 +780,29 @@ func executeActionPlatform(ctx context.Context, step *ActionStep, buttonID int, 
 		timeoutCtx, cancel := context.WithTimeout(ctx, waitTimeout)
 		defer cancel()
 
-		// Wait for process in a goroutine to allow cancellation
-		done := make(chan error, 1)
-		go func() {
-			done <- waitForProcess(timeoutCtx, sei.hProcess, waitTimeout)
-		}()
-
-		select {
-		case <-ctx.Done():
-			// Context was cancelled, terminate the process
-			bh.logger.Debugw("Killing process due to context cancellation", "app", step.App)
-			_ = terminateProcess(sei.hProcess)
-			closeHandle(sei.hProcess)
-			handleClosed = true
-			return context.Canceled
-		case err := <-done:
-			// Always close handle after wait completes (success or failure)
-			closeHandle(sei.hProcess)
-			handleClosed = true
-
-			if err != nil {
-				// Timeout or error occurred - kill the process
-				bh.logger.Debugw("Process wait failed (timeout or error), killing process", "app", step.App, "error", err)
-				_ = terminateProcess(sei.hProcess)
-				return err
-			}
+		err := waitForProcess(timeoutCtx, sei.hProcess)
+		if err == nil {
 			return nil
 		}
+
+		// Cancelled, timed out or failed - kill the process
+		bh.logger.Debugw("Process wait failed, killing process", "app", step.App, "error", err)
+		_ = terminateProcess(sei.hProcess)
+
+		if ctx.Err() != nil {
+			return context.Canceled
+		}
+
+		if errors.Is(err, context.DeadlineExceeded) {
+			return &ActionError{
+				Type:    ErrorTimeout,
+				Message: fmt.Sprintf("Process did not complete within %v", waitTimeout),
+				Step:    step,
+				Err:     err,
+			}
+		}
+
+		return err
 	} else {
 		// For wait: false, handle wait_wnd if configured
 		if step.WaitWnd != nil {
@@ -827,7 +823,7 @@ func executeActionPlatform(ctx context.Context, step *ActionStep, buttonID int, 
 				// For launchers: ignore PID check, accept any foreground window
 				// For non-launchers: check that foreground window belongs to our process
 
-				timeoutCtx, cancel := context.WithTimeout(context.Background(), timeout)
+				timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 				defer cancel()
 
 				pollInterval := 50 * time.Millisecond
@@ -846,8 +842,6 @@ func executeActionPlatform(ctx context.Context, step *ActionStep, buttonID int, 
 							if !isLauncher {
 								_ = terminateProcess(sei.hProcess)
 							}
-							closeHandle(sei.hProcess)
-							handleClosed = true
 							return &ActionError{
 								Type:    ErrorTimeout,
 								Message: fmt.Sprintf("Window did not appear in foreground within %v", timeout),
@@ -902,17 +896,7 @@ func executeActionPlatform(ctx context.Context, step *ActionStep, buttonID int, 
 								bh.logger.Debugw("SendMessageTimeout failed or timed out, window may not be ready", "hwnd", fgHwnd, "title", title)
 							}
 
-							// Start goroutine to wait for process completion (if not already terminated)
-							handleClosed = true
-							if !isLauncher {
-								go func() {
-									waitForProcess(context.Background(), sei.hProcess, INFINITE*time.Millisecond)
-									closeHandle(sei.hProcess)
-								}()
-							} else {
-								// Launcher already terminated, just close handle
-								closeHandle(sei.hProcess)
-							}
+							closeInBackground = !isLauncher
 							return nil
 						}
 
@@ -930,53 +914,40 @@ func executeActionPlatform(ctx context.Context, step *ActionStep, buttonID int, 
 			}
 		}
 
-		// Start a goroutine to wait for process completion
-		// Mark handle as closed so defer doesn't close it
-		handleClosed = true
-		go func() {
-			waitForProcess(context.Background(), sei.hProcess, INFINITE*time.Millisecond)
-			// Close handle after process completes
-			closeHandle(sei.hProcess)
-		}()
+		closeInBackground = true
 
 		return nil
 	}
 }
 
-// waitForProcess waits for a process to complete
-func waitForProcess(ctx context.Context, hProcess syscall.Handle, timeout time.Duration) error {
-	// Convert timeout to milliseconds
-	timeoutMs := uint32(timeout.Milliseconds())
-	if timeoutMs == 0 {
-		timeoutMs = INFINITE
+// waitForProcess waits for a process to complete. returns the context's error if that happens first
+func waitForProcess(ctx context.Context, hProcess syscall.Handle) error {
+	const (
+		waitObject0  = 0x0
+		waitTimeout  = 0x102
+		pollInterval = 100 // ms
+	)
+
+	// Without a way to cancel the context there's no reason to poll
+	interval := uintptr(pollInterval)
+	if ctx.Done() == nil {
+		interval = INFINITE
 	}
 
-	// Use a channel to handle context cancellation
-	done := make(chan error, 1)
-
-	go func() {
-		// Wait for process or timeout
-		ret, _, _ := procWaitForSingleObject.Call(uintptr(hProcess), uintptr(timeoutMs))
-		if ret == 0 {
-			// Process completed (WAIT_OBJECT_0 = 0)
-			done <- nil
-		} else if ret == 0x102 { // WAIT_TIMEOUT
-			done <- &ActionError{
-				Type:    ErrorTimeout,
-				Message: fmt.Sprintf("Process did not complete within %v", timeout),
-			}
-		} else {
-			// Other error codes (WAIT_FAILED = 0xFFFFFFFF, etc.)
-			done <- fmt.Errorf("WaitForSingleObject failed with code: 0x%x", ret)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-	}()
 
-	select {
-	case <-ctx.Done():
-		// Context was cancelled, return cancellation error
-		return ctx.Err()
-	case err := <-done:
-		return err
+		ret, _, callErr := procWaitForSingleObject.Call(uintptr(hProcess), interval)
+		switch ret {
+		case waitObject0:
+			return nil
+		case waitTimeout:
+			continue
+		default:
+			return fmt.Errorf("WaitForSingleObject failed with code 0x%x: %w", ret, callErr)
+		}
 	}
 }
 
@@ -1003,13 +974,6 @@ func terminateProcessHandleImpl(hProcess interface{}) error {
 		return terminateProcess(handle)
 	}
 	return fmt.Errorf("invalid process handle type: %T", hProcess)
-}
-
-// closeProcessHandleImpl closes a process handle (Windows implementation)
-func closeProcessHandleImpl(hProcess interface{}) {
-	if handle, ok := hProcess.(syscall.Handle); ok {
-		closeHandle(handle)
-	}
 }
 
 // getProcessID gets the process ID from a process handle
