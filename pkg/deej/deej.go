@@ -42,6 +42,9 @@ const (
 	busyPortMaxAttempts = 5
 )
 
+// Delay between attempts to return to the serial port after falling back to SSE
+var serialReturnDelay = 5 * time.Second
+
 // IOInterface defines the common interface for all I/O implementations (Serial, SSE, etc.)
 type IOInterface interface {
 	Start() error
@@ -89,9 +92,7 @@ type Deej struct {
 	ioMutex      sync.Mutex    // Held while starting or switching I/O interfaces
 	ioGeneration atomic.Uint64 // Incremented to make previous connectIO loops give up
 
-	ioStateMutex     sync.Mutex  // Protects the fields below
-	activeIOSettings ioSettings  // settings used by the latest attempt to connect
-	activeIO         IOInterface // interface used by the latest attempt to connect
+	activeIOSettings atomic.Pointer[ioSettings] // settings used by the latest attempt to connect
 
 	// State storage for SSE server
 	stateMutex      sync.RWMutex                      // Protects state maps
@@ -537,7 +538,8 @@ func (d *Deej) connectIO(generation uint64) {
 
 		if connected {
 			if serialErr != nil {
-				d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", settings.serialPort), "Provided COM port seems wrongly configured; using SSE transport layer")
+				d.notifier.Notify(fmt.Sprintf("Can't connect to %s!", settings.serialPort), "Provided COM port seems wrongly configured; using SSE transport layer until it's available")
+				d.returnToSerial(generation)
 			}
 			return
 		}
@@ -566,12 +568,38 @@ func (d *Deej) connectIO(generation uint64) {
 	}
 }
 
+// returnToSerial waits for the configured serial port to become available, and switches to it from SSE.
+// gives up under the same conditions as connectIO
+func (d *Deej) returnToSerial(generation uint64) {
+	for {
+		time.Sleep(serialReturnDelay)
+
+		d.ioMutex.Lock()
+
+		if d.stopped.Load() || d.ioGeneration.Load() != generation {
+			d.ioMutex.Unlock()
+			return
+		}
+
+		err := d.serial.Start()
+		if err == nil {
+			d.sse.Stop()
+		}
+		d.ioMutex.Unlock()
+
+		if err == nil {
+			d.logger.Info("Serial port is available, switched to it from SSE")
+			return
+		}
+	}
+}
+
 // startIO makes a single attempt to start the appropriate I/O interface based on the given settings.
 // must be called with ioMutex held
 func (d *Deej) startIO(settings ioSettings) (serialErr error, sseErr error, connected bool) {
-	if settings.serialConfigured() {
-		d.setActiveIO(settings, d.serial)
+	d.activeIOSettings.Store(&settings)
 
+	if settings.serialConfigured() {
 		if serialErr = d.serial.Start(); serialErr == nil {
 			return nil, nil, true // Serial started successfully, no need to try SSE
 		}
@@ -586,8 +614,6 @@ func (d *Deej) startIO(settings ioSettings) (serialErr error, sseErr error, conn
 
 	// Fallback to SSE if serial is not configured or failed to start
 	if settings.sseConfigured() {
-		d.setActiveIO(settings, d.sse)
-
 		if sseErr = d.sse.Start(); sseErr == nil {
 			return serialErr, nil, true
 		}
@@ -596,14 +622,6 @@ func (d *Deej) startIO(settings ioSettings) (serialErr error, sseErr error, conn
 	}
 
 	return serialErr, sseErr, false
-}
-
-func (d *Deej) setActiveIO(settings ioSettings, active IOInterface) {
-	d.ioStateMutex.Lock()
-	defer d.ioStateMutex.Unlock()
-
-	d.activeIOSettings = settings
-	d.activeIO = active
 }
 
 // stopIO stops all I/O interfaces, including attempts to start them, and waits for them to fully stop
@@ -629,14 +647,8 @@ func (d *Deej) reloadIO() {
 		return
 	}
 
-	d.ioStateMutex.Lock()
-	unchanged := settings == d.activeIOSettings
-	serialPreferred := settings.serialConfigured() && d.activeIO != d.serial
-	d.ioStateMutex.Unlock()
-
-	// even if nothing changed, a config reload is a chance to return to serial after falling back to SSE.
 	// lost connections are renewed by the interfaces themselves
-	if unchanged && !serialPreferred {
+	if active := d.activeIOSettings.Load(); active != nil && settings == *active {
 		return
 	}
 

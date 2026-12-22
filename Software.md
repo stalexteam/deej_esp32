@@ -54,6 +54,8 @@ The software reads configuration from `config.yaml` in the same directory as the
 
 If the connection is lost (UART or SSE), deej automatically attempts to reconnect every 2 seconds. This also applies to the first connection, so deej can be started along with the system before the serial port or the network is ready.
 
+If both UART and SSE are configured, SSE is used while the serial port is unavailable. Deej switches to UART as soon as the port appears.
+
 ### Hot-Reload Configuration
 
 The `config.yaml` file is automatically watched for changes. When you save the file:

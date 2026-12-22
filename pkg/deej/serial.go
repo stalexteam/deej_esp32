@@ -58,6 +58,9 @@ func serialInterCharacterTimeout() uint {
 	return 50
 }
 
+// replaced in tests
+var openSerialPort = serial.Open
+
 // NewSerialIO creates a SerialIO instance that uses the provided deej
 // instance's connection info to establish communications with the arduino chip
 func NewSerialIO(deej *Deej, logger *zap.SugaredLogger) (*SerialIO, error) {
@@ -154,7 +157,7 @@ func (sio *SerialIO) connect() (io.ReadWriteCloser, error) {
 
 	sio.logger.Debugw("Attempting serial connection", "port", options.PortName, "baud", options.BaudRate)
 
-	conn, err := serial.Open(options)
+	conn, err := openSerialPort(options)
 	if err != nil {
 		return nil, fmt.Errorf("open serial port %s: %w", options.PortName, err)
 	}

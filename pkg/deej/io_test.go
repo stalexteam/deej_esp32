@@ -8,10 +8,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jacobsa/go-serial/serial"
 	eventsource "github.com/stalexteam/eventsource_go"
 	"go.uber.org/zap"
 )
@@ -144,6 +147,59 @@ func TestConnectsOnceEndpointAppearsAndFollowsConfig(t *testing.T) {
 	if !d.sse.WaitForStop(0) {
 		t.Fatal("sse didn't stop")
 	}
+}
+
+type fakeSerialPort struct{ idlePort }
+
+func (*fakeSerialPort) Write(p []byte) (int, error) { return len(p), nil }
+func (*fakeSerialPort) Close() error                { return nil }
+
+func TestReturnsToSerialFromSSE(t *testing.T) {
+	previousOpen, previousDelay := openSerialPort, serialReturnDelay
+	defer func() { openSerialPort, serialReturnDelay = previousOpen, previousDelay }()
+
+	var plugged atomic.Bool
+	serialReturnDelay = 20 * time.Millisecond
+	openSerialPort = func(serial.OpenOptions) (io.ReadWriteCloser, error) {
+		if !plugged.Load() {
+			return nil, os.ErrNotExist
+		}
+		return &fakeSerialPort{idlePort{
+			chunks: []string{"{\"id\":\"sensor-pot0\",\"value\":90}\n", ""},
+			idle:   1,
+			delay:  2 * time.Millisecond,
+		}}, nil
+	}
+
+	server := httptest.NewServer(sseHandler(25))
+	defer server.Close()
+
+	f := &fakeFinder{}
+	d := newIOTestDeej(t, f)
+	d.sessions.initialize()
+	defer d.sessions.release()
+
+	d.config.ConnectionInfo.SERIAL_Port = "COM1"
+	d.config.ConnectionInfo.SERIAL_BaudRate = 115200
+	d.config.ConnectionInfo.SSE_URL = server.URL
+
+	finished := make(chan struct{})
+	go func() {
+		d.connectIO(d.ioGeneration.Add(1))
+		close(finished)
+	}()
+	eventually(t, "fallback to SSE", f.volumeIs(0.25))
+
+	plugged.Store(true)
+	if !waitForDone(finished, 5*time.Second) {
+		t.Fatal("didn't return to serial")
+	}
+	if !d.sse.WaitForStop(2 * time.Second) {
+		t.Fatal("SSE is still running")
+	}
+
+	d.stopped.Store(true)
+	d.stopIO()
 }
 
 func TestStopInterruptsUnresponsiveSSE(t *testing.T) {
