@@ -126,7 +126,7 @@ The following features are **active by default** in the provided configurations:
   
   **Momentary switches**: Use `mix_momentary.yaml`
   
-  **No switches**: Use `mix_none.yaml` (with the other two, a switch that is not connected is reported as `true`, which mutes the sound)
+  **No switches**: Use `mix_none.yaml` (with `mix_latching.yaml`, a switch that is not connected is reported as `true`, which mutes the sound)
 
 
 #### 🔧 Extra UART (Multi-Wired Setup)
