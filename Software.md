@@ -71,7 +71,9 @@ Deej runs in the system tray (Windows/Linux). Right-click the tray icon to:
 
 ### Logging
 
-All logs are saved to `logs/deej-latest-run.log` for troubleshooting.
+All logs are saved to `logs/deej-latest-run.log` for troubleshooting. The file is rotated at 20 MB, keeping the 3 previous ones.
+
+If deej ever closes by itself, check `logs/deej-crash.log`: it contains the reason of the crash.
 
 **Useful log information**:
 * **Audio devices list**: At startup, deej logs all available audio input/output devices (Windows only)

@@ -2,12 +2,15 @@ package deej
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime/debug"
 	"time"
 
 	"github.com/stalexteam/deej_esp32/pkg/deej/util"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 const (
@@ -15,7 +18,46 @@ const (
 
 	logDirectory = "logs"
 	logFilename  = "deej-latest-run.log"
+
+	// the log file is rotated when it reaches this size, keeping this many old ones
+	logMaxSizeMB  = 20
+	logMaxBackups = 3
+
+	// output of the Go runtime when the process crashes
+	crashLogFilename  = "deej-crash.log"
+	crashLogMaxSizeMB = 5
 )
+
+// SetupCrashLog makes unrecovered panics and fatal runtime errors get written to a file.
+// by default these are only printed to stderr, which doesn't exist in release builds - so deej would just vanish
+func SetupCrashLog(buildType string, version string) error {
+	if buildType != buildTypeRelease {
+		return nil
+	}
+
+	path := filepath.Join(logDirectory, crashLogFilename)
+
+	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if info, err := os.Stat(path); err == nil && info.Size() > crashLogMaxSizeMB*1024*1024 {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	}
+
+	file, err := os.OpenFile(path, flags, 0644)
+	if err != nil {
+		return fmt.Errorf("open crash log: %w", err)
+	}
+	defer file.Close() // the runtime duplicates the handle
+
+	if _, err := fmt.Fprintf(file, "--- %s started, version %s\n", time.Now().Format("2006-01-02 15:04:05"), version); err != nil {
+		return fmt.Errorf("write crash log: %w", err)
+	}
+
+	if err := debug.SetCrashOutput(file, debug.CrashOptions{}); err != nil {
+		return fmt.Errorf("set crash output: %w", err)
+	}
+
+	return nil
+}
 
 // NewLogger provides a logger instance for the whole program
 func NewLogger(buildType string) (*zap.SugaredLogger, error) {
@@ -29,7 +71,6 @@ func NewLogger(buildType string) (*zap.SugaredLogger, error) {
 
 		loggerConfig = zap.NewProductionConfig()
 
-		loggerConfig.OutputPaths = []string{filepath.Join(logDirectory, logFilename)}
 		loggerConfig.Encoding = "console"
 
 		// development: debug and above, log to stderr only, colorful
@@ -53,7 +94,25 @@ func NewLogger(buildType string) (*zap.SugaredLogger, error) {
 	// disable stack traces for cleaner logs
 	loggerConfig.DisableStacktrace = true
 
-	logger, err := loggerConfig.Build()
+	options := []zap.Option{}
+
+	// zap can't limit the size of its output file, so replace it with one that's rotated
+	if buildType == buildTypeRelease {
+		output := &lumberjack.Logger{
+			Filename:   filepath.Join(logDirectory, logFilename),
+			MaxSize:    logMaxSizeMB,
+			MaxBackups: logMaxBackups,
+		}
+
+		options = append(options, zap.WrapCore(func(zapcore.Core) zapcore.Core {
+			return zapcore.NewCore(
+				zapcore.NewConsoleEncoder(loggerConfig.EncoderConfig),
+				zapcore.AddSync(output),
+				loggerConfig.Level)
+		}))
+	}
+
+	logger, err := loggerConfig.Build(options...)
 	if err != nil {
 		return nil, fmt.Errorf("create zap logger: %w", err)
 	}

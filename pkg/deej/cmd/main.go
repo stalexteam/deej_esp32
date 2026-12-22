@@ -3,6 +3,8 @@ package main
 import (
 	"flag"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/stalexteam/deej_esp32/pkg/deej"
 )
@@ -21,7 +23,28 @@ func init() {
 	flag.Parse()
 }
 
+// useExecutableDirectory makes relative paths (config, logs) work when deej is started with a different working
+// directory, i.e. when launched along with the system. a config in the current directory still takes precedence
+func useExecutableDirectory() {
+	const configFilename = "config.yaml"
+
+	if _, err := os.Stat(configFilename); err == nil {
+		return
+	}
+
+	executable, err := os.Executable()
+	if err != nil {
+		return
+	}
+
+	directory := filepath.Dir(executable)
+	if _, err := os.Stat(filepath.Join(directory, configFilename)); err == nil {
+		_ = os.Chdir(directory)
+	}
+}
+
 func main() {
+	useExecutableDirectory()
 
 	// first we need a logger
 	logger, err := deej.NewLogger(buildType)
@@ -36,6 +59,10 @@ func main() {
 		"gitCommit", gitCommit,
 		"versionTag", versionTag,
 		"buildType", buildType)
+
+	if err := deej.SetupCrashLog(buildType, fmt.Sprintf("%s (%s)", versionTag, gitCommit)); err != nil {
+		named.Warnw("Failed to set up crash log", "error", err)
+	}
 
 	// provide a fair warning if the user's running in verbose mode
 	if verbose {

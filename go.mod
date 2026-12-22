@@ -16,6 +16,7 @@ require (
 	github.com/stalexteam/eventsource_go v0.0.0-20260110022914-058ea8a0213a
 	github.com/thoas/go-funk v0.7.0
 	go.uber.org/zap v1.27.1
+	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 )
 
 require (
