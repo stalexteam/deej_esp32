@@ -17,7 +17,6 @@ type Session interface {
 
 	GetSwitchMuteCount() int
 	SetSwitchMuteCount(count int)
-	AdjustSwitchMuteCount(delta int) int
 
 	Key() string
 	ProcessPath() string
@@ -74,15 +73,4 @@ func (s *baseSession) SetSwitchMuteCount(count int) {
 	s.switchMuteLock.Lock()
 	s.switchMuteCount = count
 	s.switchMuteLock.Unlock()
-}
-
-func (s *baseSession) AdjustSwitchMuteCount(delta int) int {
-	s.switchMuteLock.Lock()
-	s.switchMuteCount += delta
-	if s.switchMuteCount < 0 {
-		s.switchMuteCount = 0
-	}
-	current := s.switchMuteCount
-	s.switchMuteLock.Unlock()
-	return current
 }

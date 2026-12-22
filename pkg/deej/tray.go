@@ -78,7 +78,7 @@ func (d *Deej) initializeTray(onDone func()) {
 
 					// performance: the reason that forcing a refresh here is okay is that users can't spam the
 					// right-click -> select-this-option sequence at a rate that's meaningful to performance
-					d.sessions.refreshSessions(true)
+					d.sessions.queueRefresh()
 				}
 			}
 		}()

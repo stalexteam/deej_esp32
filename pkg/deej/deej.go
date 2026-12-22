@@ -36,8 +36,6 @@ type IOInterface interface {
 	Start() error
 	Stop()
 	WaitForStop(timeout time.Duration) bool // Wait for connection to be fully stopped (optional, returns false if not implemented)
-	SubscribeToSliderMoveEvents() chan SliderMoveEvent
-	SubscribeToSwitchEvents() chan SwitchEvent
 }
 
 var (
@@ -60,12 +58,7 @@ type Deej struct {
 	version     string
 	verbose     bool
 	stopping    sync.Once   // Ensures signalStop is only called once
-	stopped     atomic.Bool // Set to true once shutdown begins; guards handleStateEvent from sending to closed channels
-
-	// Common event consumers for all I/O implementations
-	sliderMoveConsumers []chan SliderMoveEvent
-	switchConsumers     []chan SwitchEvent
-	consumersMutex      sync.RWMutex // Protects consumers slices
+	stopped     atomic.Bool // Set to true once shutdown begins
 
 	// Synchronization for I/O operations
 	ioMutex sync.Mutex // Protects io field and startIO() calls
@@ -98,16 +91,14 @@ func NewDeej(logger *zap.SugaredLogger, verbose bool) (*Deej, error) {
 	}
 
 	d := &Deej{
-		logger:              logger,
-		notifier:            notifier,
-		config:              config,
-		stopChannel:         make(chan bool),
-		verbose:             verbose,
-		sliderMoveConsumers: []chan SliderMoveEvent{},
-		switchConsumers:     []chan SwitchEvent{},
-		sensorStates:        make(map[string]map[string]interface{}),
-		switchStates:        make(map[string]map[string]interface{}),
-		switchStateByID:     make(map[int]bool),
+		logger:          logger,
+		notifier:        notifier,
+		config:          config,
+		stopChannel:     make(chan bool),
+		verbose:         verbose,
+		sensorStates:    make(map[string]map[string]interface{}),
+		switchStates:    make(map[string]map[string]interface{}),
+		switchStateByID: make(map[int]bool),
 	}
 
 	serial, err := NewSerialIO(d, logger)
@@ -175,11 +166,9 @@ func (d *Deej) Initialize() error {
 		d.buttonHandler.UpdateConfig(d.config.ButtonsMapping)
 	}
 
-	// initialize the session map
-	if err := d.sessions.initialize(); err != nil {
-		d.logger.Errorw("Failed to initialize session map", "error", err)
-		return fmt.Errorf("init session map: %w", err)
-	}
+	// initialize the session map. sessions are acquired in the background,
+	// because the audio service might not be ready yet when starting along with the system
+	d.sessions.initialize()
 
 	// decide whether to run with/without tray
 	if _, noTraySet := os.LookupEnv(envNoTray); noTraySet {
@@ -256,8 +245,6 @@ func (d *Deej) signalStop() {
 	d.stopping.Do(func() {
 		d.logger.Debug("Signalling stop channel")
 
-		// Mark as stopped before closing channels so that handleStateEvent
-		// stops dispatching events without relying on recover() from channel panics.
 		d.stopped.Store(true)
 
 		select {
@@ -284,9 +271,6 @@ func (d *Deej) stop() error {
 		}
 	}
 
-	// Close all event channels to signal goroutines to exit
-	d.closeEventChannels()
-
 	// Cancel all running button actions
 	if d.buttonHandler != nil {
 		d.logger.Debug("Cancelling all running button actions on shutdown")
@@ -310,29 +294,6 @@ func (d *Deej) stop() error {
 	d.logger.Sync()
 
 	return nil
-}
-
-// closeEventChannels closes all event channels to signal goroutines to exit
-func (d *Deej) closeEventChannels() {
-	d.consumersMutex.Lock()
-	defer d.consumersMutex.Unlock()
-
-	sliderCount := len(d.sliderMoveConsumers)
-	switchCount := len(d.switchConsumers)
-
-	// Close all slider move event channels
-	for _, ch := range d.sliderMoveConsumers {
-		close(ch)
-	}
-	d.sliderMoveConsumers = nil
-
-	// Close all switch event channels
-	for _, ch := range d.switchConsumers {
-		close(ch)
-	}
-	d.switchConsumers = nil
-
-	d.logger.Debugw("Closed all event channels", "sliderChannels", sliderCount, "switchChannels", switchCount)
 }
 
 // handleStateEvent processes state events from I/O interfaces (SSE or Serial)
@@ -417,29 +378,10 @@ func (d *Deej) handleStateEvent(logger *zap.SugaredLogger, data []byte) {
 			n = 1 - n
 		}
 
-		move := SliderMoveEvent{
+		d.sessions.queueSliderMove(SliderMoveEvent{
 			SliderID:     idx,
 			PercentValue: n,
-		}
-
-		d.consumersMutex.RLock()
-		consumers := make([]chan SliderMoveEvent, len(d.sliderMoveConsumers))
-		copy(consumers, d.sliderMoveConsumers)
-		d.consumersMutex.RUnlock()
-
-		for _, c := range consumers {
-			// If shutdown has begun, channels may already be closed — stop dispatching.
-			// We check the flag rather than using recover() to avoid silently swallowing panics
-			// that could indicate real bugs unrelated to shutdown.
-			if d.stopped.Load() {
-				return
-			}
-			select {
-			case c <- move:
-			default:
-				// Channel is full, drop the event
-			}
-		}
+		})
 		return
 	}
 
@@ -467,29 +409,12 @@ func (d *Deej) handleStateEvent(logger *zap.SugaredLogger, data []byte) {
 		d.switchStateByID[idx] = state
 		d.stateMutex.Unlock()
 
-		sw := SwitchEvent{
+		d.sessions.queueSwitch(SwitchEvent{
 			SwitchID:  idx,
 			State:     state,
 			PrevState: prevState,
 			HasPrev:   hasPrev,
-		}
-
-		d.consumersMutex.RLock()
-		consumers := make([]chan SwitchEvent, len(d.switchConsumers))
-		copy(consumers, d.switchConsumers)
-		d.consumersMutex.RUnlock()
-
-		for _, c := range consumers {
-			// Same shutdown guard as for slider events above
-			if d.stopped.Load() {
-				return
-			}
-			select {
-			case c <- sw:
-			default:
-				// Channel is full, drop the event
-			}
-		}
+		})
 		return
 	}
 
@@ -540,24 +465,6 @@ func (d *Deej) handleStateEvent(logger *zap.SugaredLogger, data []byte) {
 		}
 		return
 	}
-}
-
-// SubscribeToSliderMoveEvents returns an unbuffered channel that receives a SliderMoveEvent every time a slider moves
-func (d *Deej) SubscribeToSliderMoveEvents() chan SliderMoveEvent {
-	ch := make(chan SliderMoveEvent)
-	d.consumersMutex.Lock()
-	d.sliderMoveConsumers = append(d.sliderMoveConsumers, ch)
-	d.consumersMutex.Unlock()
-	return ch
-}
-
-// SubscribeToSwitchEvents returns an unbuffered channel that receives a SwitchEvent every time a switch changes
-func (d *Deej) SubscribeToSwitchEvents() chan SwitchEvent {
-	ch := make(chan SwitchEvent)
-	d.consumersMutex.Lock()
-	d.switchConsumers = append(d.switchConsumers, ch)
-	d.consumersMutex.Unlock()
-	return ch
 }
 
 // GetSwitchState returns the last known raw switch state.

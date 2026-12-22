@@ -1,8 +1,10 @@
 package deej
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,23 @@ type sessionMap struct {
 
 	lastSessionRefresh time.Time
 	unmappedSessions   []Session
+
+	// false until sessions are successfully acquired, and after a failure to re-acquire them
+	loaded bool
+
+	// keys of sessions that were already logged at INFO level
+	loggedSessionKeys map[string]struct{}
+
+	// work waiting to be picked up by the worker goroutine, which is the only one
+	// allowed to touch audio sessions and all of the fields above
+	queueLock       sync.Mutex
+	pendingRefresh  bool
+	pendingSwitches []SwitchEvent
+	pendingSliders  map[int]float32 // only the latest position of each slider matters
+
+	wakeChannel chan struct{}
+	stopChannel chan struct{}
+	doneChannel chan struct{}
 }
 
 // SliderMoveEvent represents a single slider move captured by deej
@@ -65,6 +84,14 @@ const (
 	// to manually refresh sessions). a cleaner way to do this down the line is by registering to notifications
 	// whenever a new session is added, but that's too hard to justify for how easy this solution is
 	maxTimeBetweenSessionRefreshes = time.Second * 45
+
+	// delay between attempts to acquire sessions after a failure (doubled each time, up to the maximum).
+	// this is expected when starting along with the system, as the audio service might not be ready yet
+	minSessionRetryDelay = time.Second
+	maxSessionRetryDelay = time.Second * 30
+
+	// how long to wait for the worker to release all sessions during shutdown
+	sessionReleaseTimeout = time.Second * 3
 )
 
 // this matches friendly device names (on Windows), e.g. "Headphones (Realtek Audio)"
@@ -79,6 +106,12 @@ func newSessionMap(deej *Deej, logger *zap.SugaredLogger, sessionFinder SessionF
 		m:             make(map[string][]Session),
 		lock:          &sync.Mutex{},
 		sessionFinder: sessionFinder,
+
+		loggedSessionKeys: make(map[string]struct{}),
+		pendingSliders:    make(map[int]float32),
+		wakeChannel:       make(chan struct{}, 1),
+		stopChannel:       make(chan struct{}),
+		doneChannel:       make(chan struct{}),
 	}
 
 	logger.Debug("Created session map instance")
@@ -86,40 +119,171 @@ func newSessionMap(deej *Deej, logger *zap.SugaredLogger, sessionFinder SessionF
 	return m, nil
 }
 
-func (m *sessionMap) initialize() error {
-	// Log all available audio devices at startup
-	if devices, err := m.sessionFinder.GetAllDevices(); err == nil {
-		m.logger.Infow("Available audio devices", "count", len(devices))
-		for _, device := range devices {
-			if device.Description != "" {
-				m.logger.Infow("Audio device", "name", device.Name, "type", device.Type, "description", device.Description)
-			} else {
-				m.logger.Infow("Audio device", "name", device.Name, "type", device.Type)
-			}
-		}
-	} else {
-		m.logger.Warnw("Failed to enumerate audio devices", "error", err)
-	}
-
-	if err := m.getAndAddSessions(); err != nil {
-		m.logger.Warnw("Failed to get all sessions during session map initialization", "error", err)
-		return fmt.Errorf("get all sessions during init: %w", err)
-	}
-
+// initialize starts acquiring sessions and handling events in the background
+func (m *sessionMap) initialize() {
 	m.setupOnConfigReload()
-	m.setupOnSliderMove()
-	m.setupOnSwitchEvent()
+
+	go m.run()
+}
+
+// run is the worker goroutine. on Windows, audio sessions are COM objects that depend on the OS thread they're used
+// from, and can't be released while another goroutine is using them. so everything that touches them happens here
+func (m *sessionMap) run() {
+	defer close(m.doneChannel)
+
+	// deliberately never unlocked: the thread is then discarded along with this goroutine
+	runtime.LockOSThread()
+
+	m.logAudioDevices()
+	m.refreshSessions(true)
+
+	retryDelay := minSessionRetryDelay
+	var retryChannel <-chan time.Time
+
+	for {
+		m.processPending()
+
+		if m.loaded {
+			retryDelay = minSessionRetryDelay
+			retryChannel = nil
+		} else if retryChannel == nil {
+			m.logger.Infow("Audio sessions are unavailable, will try again", "delay", retryDelay)
+			retryChannel = time.After(retryDelay)
+			retryDelay = min(retryDelay*2, maxSessionRetryDelay)
+		}
+
+		select {
+		case <-m.stopChannel:
+			m.clear()
+
+			if err := m.sessionFinder.Release(); err != nil {
+				m.logger.Warnw("Failed to release session finder during session map release", "error", err)
+			}
+
+			return
+
+		case <-m.wakeChannel:
+
+		case <-retryChannel:
+			retryChannel = nil
+			m.refreshSessions(true)
+		}
+	}
+}
+
+// release stops the worker and releases all sessions. must only be called once, after initialize
+func (m *sessionMap) release() error {
+	close(m.stopChannel)
+
+	select {
+	case <-m.doneChannel:
+		return nil
+	case <-time.After(sessionReleaseTimeout):
+		return errors.New("timed out waiting for audio sessions to be released")
+	}
+}
+
+// queueSliderMove schedules a slider move to be handled. never blocks.
+// if the previous move of the same slider wasn't handled yet, it's replaced
+func (m *sessionMap) queueSliderMove(event SliderMoveEvent) {
+	m.queueLock.Lock()
+	m.pendingSliders[event.SliderID] = event.PercentValue
+	m.queueLock.Unlock()
+
+	m.wake()
+}
+
+// queueSwitch schedules a switch change to be handled. never blocks
+func (m *sessionMap) queueSwitch(event SwitchEvent) {
+	m.queueLock.Lock()
+	m.pendingSwitches = append(m.pendingSwitches, event)
+	m.queueLock.Unlock()
+
+	m.wake()
+}
+
+// queueRefresh schedules a forced refresh of all sessions. never blocks
+func (m *sessionMap) queueRefresh() {
+	m.queueLock.Lock()
+	m.pendingRefresh = true
+	m.queueLock.Unlock()
+
+	m.wake()
+}
+
+func (m *sessionMap) wake() {
+	select {
+	case m.wakeChannel <- struct{}{}:
+	default:
+		// the worker is already going to wake up
+	}
+}
+
+// processPending handles queued work until there's none left
+func (m *sessionMap) processPending() {
+	for {
+		select {
+		case <-m.stopChannel:
+			return
+		default:
+		}
+
+		handle := m.nextPending()
+		if handle == nil {
+			return
+		}
+
+		handle()
+	}
+}
+
+func (m *sessionMap) nextPending() func() {
+	m.queueLock.Lock()
+	defer m.queueLock.Unlock()
+
+	if m.pendingRefresh {
+		m.pendingRefresh = false
+		return func() { m.refreshSessions(true) }
+	}
+
+	if !m.loaded {
+
+		// slider positions are kept until there's something to apply them to. switch changes don't need to be,
+		// because acquiring sessions applies the current state of all switches
+		m.pendingSwitches = nil
+		return nil
+	}
+
+	if len(m.pendingSwitches) > 0 {
+		event := m.pendingSwitches[0]
+		m.pendingSwitches = m.pendingSwitches[1:]
+		return func() { m.handleSwitchEvent(event) }
+	}
+
+	for sliderID, value := range m.pendingSliders {
+		delete(m.pendingSliders, sliderID)
+		return func() { m.handleSliderMoveEvent(SliderMoveEvent{SliderID: sliderID, PercentValue: value}) }
+	}
 
 	return nil
 }
 
-func (m *sessionMap) release() error {
-	if err := m.sessionFinder.Release(); err != nil {
-		m.logger.Warnw("Failed to release session finder during session map release", "error", err)
-		return fmt.Errorf("release session finder during release: %w", err)
+// logAudioDevices logs all available audio devices, so that users can find out their names
+func (m *sessionMap) logAudioDevices() {
+	devices, err := m.sessionFinder.GetAllDevices()
+	if err != nil {
+		m.logger.Warnw("Failed to enumerate audio devices", "error", err)
+		return
 	}
 
-	return nil
+	m.logger.Infow("Available audio devices", "count", len(devices))
+	for _, device := range devices {
+		if device.Description != "" {
+			m.logger.Infow("Audio device", "name", device.Name, "type", device.Type, "description", device.Description)
+		} else {
+			m.logger.Infow("Audio device", "name", device.Name, "type", device.Type)
+		}
+	}
 }
 
 // assumes the session map is clean!
@@ -138,10 +302,14 @@ func (m *sessionMap) getAndAddSessions() error {
 
 	for _, session := range sessions {
 		m.add(session)
-		m.applySwitchMuteState(session)
 
-		// Log all sessions at INFO level so they appear in release build logs
-		m.logger.Infow("Audio session", "key", session.Key(), "session", session)
+		// log each session at INFO level so it appears in release build logs, but only the first time it's seen
+		if _, logged := m.loggedSessionKeys[session.Key()]; !logged {
+			m.loggedSessionKeys[session.Key()] = struct{}{}
+			m.logger.Infow("Audio session", "key", session.Key(), "session", session)
+		} else {
+			m.logger.Debugw("Audio session", "key", session.Key(), "session", session)
+		}
 
 		if !m.sessionMapped(session) {
 			m.logger.Debugw("Tracking unmapped session", "session", session)
@@ -149,100 +317,55 @@ func (m *sessionMap) getAndAddSessions() error {
 		}
 	}
 
-	m.logger.Infow("Got all audio sessions successfully", "count", len(sessions))
+	// switches can target unmapped sessions, so this has to wait until all of those are known
+	for _, session := range sessions {
+		m.applySwitchMuteState(session)
+	}
+
+	m.logger.Debugw("Got all audio sessions successfully", "count", len(sessions))
 	m.logger.Debugw("Session map details", "sessionMap", m)
 
-	// evict stale process path cache entries — remove PIDs that are no longer alive.
-	// we do this here because getAndAddSessions is the only place where we have
-	// the complete and up-to-date list of active audio sessions (and thus their PIDs).
-	m.evictStaleProcessPathCache(sessions)
-
 	return nil
-}
-
-// evictStaleProcessPathCache removes cached process paths for PIDs that are no longer
-// present in the current set of audio sessions. This prevents the cache from growing
-// unboundedly and ensures stale paths don't linger after a process exits.
-func (m *sessionMap) evictStaleProcessPathCache(sessions []Session) {
-	// collect all active PIDs from wcaSessions (master/system sessions have no PID)
-	activePIDs := make([]int, 0, len(sessions))
-	for _, session := range sessions {
-		if wca, ok := session.(*wcaSession); ok && wca.pid > 0 {
-			activePIDs = append(activePIDs, int(wca.pid))
-		}
-	}
-
-	evicted := util.GlobalProcessPathCache.EvictStale(activePIDs)
-	if evicted > 0 {
-		m.logger.Debugw("Evicted stale process path cache entries",
-			"evicted", evicted,
-			"remaining", util.GlobalProcessPathCache.Size())
-	}
 }
 
 func (m *sessionMap) setupOnConfigReload() {
 	configReloadedChannel := m.deej.config.SubscribeToChanges()
 
 	go func() {
-		for {
-			<-configReloadedChannel
+		// ends when the channel is closed during shutdown
+		for range configReloadedChannel {
 			m.logger.Info("Detected config reload, attempting to re-acquire all audio sessions")
-			// Use force=true to ensure sessions are refreshed even if minTimeBetweenSessionRefreshes hasn't passed.
+
+			// a forced refresh is needed even if minTimeBetweenSessionRefreshes hasn't passed.
 			// This is critical when paths are added/removed/changed in the config, as we need to re-evaluate
 			// all sessions against the new mapping immediately.
-			m.refreshSessions(true)
-		}
-	}()
-}
-
-func (m *sessionMap) setupOnSliderMove() {
-	sliderEventsChannel := m.deej.SubscribeToSliderMoveEvents()
-
-	go func() {
-		for {
-			event, ok := <-sliderEventsChannel
-			if !ok {
-				// channel was closed by closeEventChannels() during shutdown — exit cleanly
-				m.logger.Info("Slider events channel closed, session map handler exiting")
-				return
-			}
-			m.handleSliderMoveEvent(event)
-		}
-	}()
-}
-
-func (m *sessionMap) setupOnSwitchEvent() {
-	switchEventsChannel := m.deej.SubscribeToSwitchEvents()
-
-	go func() {
-		for {
-			event, ok := <-switchEventsChannel
-			if !ok {
-				// channel was closed by closeEventChannels() during shutdown — exit cleanly
-				m.logger.Info("Switch events channel closed, session map handler exiting")
-				return
-			}
-			m.handleSwitchEvent(event)
+			m.queueRefresh()
 		}
 	}()
 }
 
 // performance: explain why force == true at every such use to avoid unintended forced refresh spams
-func (m *sessionMap) refreshSessions(force bool) {
+// returns true if the refresh was attempted. whether it succeeded is indicated by m.loaded
+func (m *sessionMap) refreshSessions(force bool) bool {
 
 	// make sure enough time passed since the last refresh, unless force is true in which case always clear
 	if !force && m.lastSessionRefresh.Add(minTimeBetweenSessionRefreshes).After(time.Now()) {
-		return
+		return false
 	}
 
 	// clear and release sessions first
 	m.clear()
 
-	if err := m.getAndAddSessions(); err != nil {
-		m.logger.Warnw("Failed to re-acquire all audio sessions", "error", err)
+	err := m.getAndAddSessions()
+	m.loaded = err == nil
+
+	if err != nil {
+		m.logger.Warnw("Failed to acquire all audio sessions", "error", err)
 	} else {
-		m.logger.Debug("Re-acquired sessions successfully")
+		m.logger.Debug("Acquired sessions successfully")
 	}
+
+	return true
 }
 
 // returns true if a session is not currently mapped to any slider, false otherwise
@@ -309,8 +432,43 @@ func (m *sessionMap) handleSliderMoveEvent(event SliderMoveEvent) {
 		return
 	}
 
-	targetFound := false
-	adjustmentFailed := false
+	refreshed := false
+
+	if m.loaded {
+		targetFound, adjustmentFailed := m.applySliderMove(event, targets)
+
+		// if we still haven't found a target or the volume adjustment failed, maybe look for the target again.
+		// processes could've opened since the last time this slider moved.
+		// if they haven't, the cooldown will take care to not spam it up
+		if !targetFound {
+			refreshed = m.refreshSessions(false)
+		} else if adjustmentFailed {
+
+			// performance: the reason that forcing a refresh here is okay is that we'll only get here
+			// when a session's SetVolume call errored, such as in the case of a stale master session
+			// (or another, more catastrophic failure happens)
+			refreshed = m.refreshSessions(true)
+		}
+	}
+
+	if !m.loaded {
+
+		// there are no sessions right now. keep this move for later, unless there's already a newer one
+		m.queueLock.Lock()
+		if _, newer := m.pendingSliders[event.SliderID]; !newer {
+			m.pendingSliders[event.SliderID] = event.PercentValue
+		}
+		m.queueLock.Unlock()
+	} else if refreshed {
+
+		// this could've been the last move of this slider, so make sure it's applied to the new sessions
+		m.applySliderMove(event, targets)
+	}
+}
+
+// applySliderMove sets the volume of all sessions matching the given targets.
+// returns whether there are any such sessions, and whether adjusting any of them failed
+func (m *sessionMap) applySliderMove(event SliderMoveEvent, targets []string) (targetFound bool, adjustmentFailed bool) {
 
 	// for each possible target for this slider...
 	for _, target := range targets {
@@ -367,18 +525,7 @@ func (m *sessionMap) handleSliderMoveEvent(event SliderMoveEvent) {
 		}
 	}
 
-	// if we still haven't found a target or the volume adjustment failed, maybe look for the target again.
-	// processes could've opened since the last time this slider moved.
-	// if they haven't, the cooldown will take care to not spam it up
-	if !targetFound {
-		m.refreshSessions(false)
-	} else if adjustmentFailed {
-
-		// performance: the reason that forcing a refresh here is okay is that we'll only get here
-		// when a session's SetVolume call errored, such as in the case of a stale master session
-		// (or another, more catastrophic failure happens)
-		m.refreshSessions(true)
-	}
+	return targetFound, adjustmentFailed
 }
 
 func (m *sessionMap) applySwitchStateToSession(session Session, state bool, prevState bool, hasPrev bool) bool {
@@ -386,20 +533,9 @@ func (m *sessionMap) applySwitchStateToSession(session Session, state bool, prev
 		return false
 	}
 
-	delta := 0
-	if hasPrev {
-		if state {
-			delta = 1
-		} else {
-			delta = -1
-		}
-	} else if state {
-		delta = 1
-	}
-
-	if delta != 0 {
-		session.AdjustSwitchMuteCount(delta)
-	}
+	// always count from scratch: a session refresh might have already accounted for this very event,
+	// so adjusting the existing count could count the same switch twice and leave the session muted forever
+	session.SetSwitchMuteCount(m.calculateSwitchMuteCount(session))
 
 	if session.GetSwitchMuteCount() > 0 {
 		if !session.GetMute() {
@@ -488,8 +624,34 @@ func (m *sessionMap) handleSwitchEvent(event SwitchEvent) {
 		prevState = !prevState
 	}
 
-	targetFound := false
-	actionFailed := false
+	if !m.loaded {
+		return // the current state of all switches will be applied when sessions are acquired
+	}
+
+	targetFound, actionFailed := m.applySwitchEvent(event, targets, state, prevState)
+
+	refreshed := false
+	if !targetFound {
+		refreshed = m.refreshSessions(false)
+	} else if actionFailed {
+		refreshed = m.refreshSessions(true)
+	}
+
+	// refreshing only ever mutes sessions, so apply the event again in case it's supposed to unmute them
+	if refreshed && m.loaded {
+		m.applySwitchEvent(event, targets, state, prevState)
+	}
+}
+
+// applySwitchEvent updates the mute state of all sessions matching the given targets.
+// returns whether there are any such sessions, and whether updating any of them failed
+func (m *sessionMap) applySwitchEvent(
+	event SwitchEvent,
+	targets []string,
+	state bool,
+	prevState bool,
+) (targetFound bool, actionFailed bool) {
+
 	appliedSessions := make(map[Session]struct{})
 
 	applyToSession := func(session Session) {
@@ -528,11 +690,7 @@ func (m *sessionMap) handleSwitchEvent(event SwitchEvent) {
 		}
 	}
 
-	if !targetFound {
-		m.refreshSessions(false)
-	} else if actionFailed {
-		m.refreshSessions(true)
-	}
+	return targetFound, actionFailed
 }
 
 func (m *sessionMap) targetHasSpecialTransform(target string) bool {

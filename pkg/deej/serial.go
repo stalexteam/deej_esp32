@@ -231,17 +231,6 @@ func (sio *SerialIO) WaitForStop(timeout time.Duration) bool {
 	return false
 }
 
-// SubscribeToSliderMoveEvents returns an unbuffered channel that receives
-// a sliderMoveEvent struct every time a slider moves
-func (sio *SerialIO) SubscribeToSliderMoveEvents() chan SliderMoveEvent {
-	return sio.deej.SubscribeToSliderMoveEvents()
-}
-
-// SubscribeToSwitchEvents returns an unbuffered channel that receives a SwitchEvent every time a switch changes
-func (sio *SerialIO) SubscribeToSwitchEvents() chan SwitchEvent {
-	return sio.deej.SubscribeToSwitchEvents()
-}
-
 func (sio *SerialIO) setupOnConfigReload() {
 	configReloadedChannel := sio.deej.config.SubscribeToChanges()
 

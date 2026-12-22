@@ -532,13 +532,3 @@ func (sio *SseIO) close(logger *zap.SugaredLogger) {
 	sio.currentURL = ""
 	atomic.StoreInt32(&sio.connected, 0)
 }
-
-// SubscribeToSliderMoveEvents returns an unbuffered channel that receives a SliderMoveEvent every time a slider moves
-func (sio *SseIO) SubscribeToSliderMoveEvents() chan SliderMoveEvent {
-	return sio.deej.SubscribeToSliderMoveEvents()
-}
-
-// SubscribeToSwitchEvents returns an unbuffered channel that receives a SwitchEvent every time a switch changes
-func (sio *SseIO) SubscribeToSwitchEvents() chan SwitchEvent {
-	return sio.deej.SubscribeToSwitchEvents()
-}

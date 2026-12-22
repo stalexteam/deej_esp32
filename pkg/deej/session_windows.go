@@ -13,6 +13,7 @@ import (
 )
 
 var errNoSuchProcess = errors.New("no such process")
+var errSessionExpired = errors.New("session expired")
 var errRefreshSessions = errors.New("trigger session refresh")
 
 type wcaSession struct {
@@ -35,9 +36,11 @@ type masterSession struct {
 
 	eventCtx *ole.GUID
 
-	stale bool // when set to true, we should refresh sessions on the next call to SetVolume
+	isStale func() bool // optional. when it returns true, we should refresh sessions on the next call to SetVolume
 }
 
+// newWCASession creates a session that takes ownership of control and volume.
+// if it fails, releasing them remains the caller's responsibility
 func newWCASession(
 	logger *zap.SugaredLogger,
 	control *wca.IAudioSessionControl2,
@@ -64,8 +67,6 @@ func newWCASession(
 		process, err := ps.FindProcess(int(pid))
 		if err != nil {
 			logger.Warnw("Failed to find process name by ID", "pid", pid, "error", err)
-			defer s.Release()
-
 			return nil, fmt.Errorf("find process name by pid: %w", err)
 		}
 
@@ -125,11 +126,13 @@ func newMasterSession(
 	eventCtx *ole.GUID,
 	key string,
 	loggerKey string,
-) (*masterSession, error) {
+	isStale func() bool,
+) *masterSession {
 
 	s := &masterSession{
 		volume:   volume,
 		eventCtx: eventCtx,
+		isStale:  isStale,
 	}
 
 	s.logger = logger.Named(loggerKey)
@@ -139,7 +142,7 @@ func newMasterSession(
 
 	s.logger.Debugw(sessionCreationLogMessage, "session", s)
 
-	return s, nil
+	return s
 }
 
 func (s *wcaSession) GetVolume() float32 {
@@ -222,7 +225,7 @@ func (s *masterSession) GetVolume() float32 {
 }
 
 func (s *masterSession) SetVolume(v float32) error {
-	if s.stale {
+	if s.isStale != nil && s.isStale() {
 		s.logger.Warnw("Session expired because default device has changed, triggering session refresh")
 		return errRefreshSessions
 	}
@@ -250,7 +253,7 @@ func (s *masterSession) GetMute() bool {
 }
 
 func (s *masterSession) SetMute(v bool, silent bool) error {
-	if s.stale {
+	if s.isStale != nil && s.isStale() {
 		s.logger.Warnw("Session expired because default device has changed, triggering session refresh")
 		return errRefreshSessions
 	}
@@ -278,8 +281,4 @@ func (s *masterSession) ProcessPath() string {
 
 func (s *masterSession) String() string {
 	return fmt.Sprintf(sessionStringFormat, s.humanReadableDesc, s.GetVolume())
-}
-
-func (s *masterSession) markAsStale() {
-	s.stale = true
 }
