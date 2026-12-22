@@ -21,6 +21,10 @@ func TestRealSessionFinder(t *testing.T) {
 		t.Skip("audio is unavailable: ", err)
 	}
 
+	if _, err := finder.GetAllSessions(); err != nil {
+		t.Skip("audio is unavailable: ", err)
+	}
+
 	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); {
 		sessions, err := finder.GetAllSessions()
 		if err != nil {

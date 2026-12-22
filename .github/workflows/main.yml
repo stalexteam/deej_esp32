@@ -12,27 +12,34 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        # newer Ubuntu versions don't provide libappindicator3-dev and libwebkit2gtk-4.0-dev
+        os: [windows-latest, ubuntu-22.04]
         mode: [release, dev]
-        go: ["1.14"]
 
     steps:
-      - name: Setup Go
-        uses: actions/setup-go@v2
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
-          go-version: ${{ matrix.go }}
+          fetch-depth: 0 # the build number is the number of commits
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
 
       - name: Install prerequisites (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libappindicator3-dev libwebkit2gtk-4.0-dev
 
-      - name: Checkout
-        uses: actions/checkout@v2
+      - name: Test
+        run: go test ./pkg/deej ./pkg/deej/util
+        env:
+          GOARCH: ${{ runner.os == 'Windows' && '386' || 'amd64' }} # same as the release builds
 
       - name: Build deej (Windows)
         if: runner.os == 'Windows'
-        run: pkg/deej/scripts/windows/build-${{ matrix.mode }}.bat
-        shell: cmd
+        run: pkg/deej/scripts/windows/build-${{ matrix.mode }}.ps1
+        shell: pwsh
 
       - name: Build deej (Linux)
         if: runner.os == 'Linux'
