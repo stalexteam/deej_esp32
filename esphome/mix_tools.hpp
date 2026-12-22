@@ -22,7 +22,7 @@ inline void set_vref(sensor::Sensor *sens) {
     global_vref_sensor = sens;
 }
 
-extern int mixer_pot_value[MIXER_POT_COUNT_MAX];
+extern int mixer_pot_value[MIXER_POT_COUNT_MAX]; // 0..1000, -1 = unknown (must not be sent)
 extern int mixer_pot_max_id;
 inline void hostsend_pot(int id) {
     char buf[64] = {0, };
@@ -53,10 +53,10 @@ inline void process_pot(
         vref_raw = (uint16_t)global_vref_sensor->state;
     }
 
-    int cand = 0;
-    if (vref_raw >= 32) {
-        cand = (int)((uint32_t)pot_raw * 1000u / vref_raw);
-    }
+    // The value can't be calculated without vref. Leave it as is, sending 0 instead would mute the sound
+    if (vref_raw < 32) return;
+
+    int cand = (int)((uint32_t)pot_raw * 1000u / vref_raw);
 
     if (invert) cand = 1000 - cand;
     if (cand < 15) cand = 0;
@@ -79,7 +79,7 @@ inline void process_pot(
     }
 }
 
-extern int mixer_sw_state[MIXER_SW_COUNT_MAX];
+extern int mixer_sw_state[MIXER_SW_COUNT_MAX]; // 0 or 1, -1 = unknown (must not be sent)
 extern int mixer_sw_max_id;
 inline void hostsend_sw(int id) {
     char buf[64] = {0, };
@@ -134,9 +134,9 @@ inline std::string process_btn(int btn, const char* value) {
 
 inline void hostsend_all() {
     for (int i = 0; i <= mixer_pot_max_id; i++) {
-        hostsend_pot(i);
+        if (mixer_pot_value[i] >= 0) hostsend_pot(i);
     }
     for (int i = 0; i <= mixer_sw_max_id; i++) {
-        hostsend_sw(i);
+        if (mixer_sw_state[i] >= 0) hostsend_sw(i);
     }
 }
